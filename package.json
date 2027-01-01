@@ -1,0 +1,15 @@
+{
+  "name": "autonomous-data-analyst",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@12.31.0",
+  "scripts": {
+    "dev": "pnpm --filter @autonomous-data-analyst/web dev",
+    "build": "pnpm --filter @autonomous-data-analyst/web build",
+    "start": "pnpm --filter @autonomous-data-analyst/web start",
+    "lint": "pnpm --filter @autonomous-data-analyst/web lint",
+    "typecheck": "pnpm --filter @autonomous-data-analyst/web typecheck",
+    "test": "pnpm --filter @autonomous-data-analyst/web test",
+    "test:e2e": "pnpm --filter @autonomous-data-analyst/web test:e2e"
+  }
+}

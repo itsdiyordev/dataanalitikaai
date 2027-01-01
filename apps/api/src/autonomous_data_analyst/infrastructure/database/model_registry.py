@@ -1,0 +1,15 @@
+"""Explicit registry exposing SQLAlchemy metadata to Alembic migrations.
+
+Future domain model modules will be explicitly imported here when introduced.
+Do NOT recursively auto-import modules or add placeholder domain tables.
+"""
+
+from sqlalchemy import MetaData
+
+from autonomous_data_analyst.infrastructure.database.base import Base
+from autonomous_data_analyst.infrastructure.outbox import models as _outbox_models  # noqa: F401
+
+
+def get_target_metadata() -> MetaData:
+    """Return the centralized MetaData registered for Alembic autogenerate."""
+    return Base.metadata

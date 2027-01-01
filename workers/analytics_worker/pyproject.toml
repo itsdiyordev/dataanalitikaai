@@ -1,0 +1,15 @@
+[project]
+name = "autonomous-data-analyst-analytics-worker"
+version = "0.0.0"
+description = "Isolated DuckDB Analytics Worker boundary placeholder (SEC-028, ADR-007). No API/DB/Redis/LLM secrets."
+requires-python = ">=3.12"
+dependencies = []
+
+# SECURITY BOUNDARY:
+# This package MUST remain independent from `apps/api` privileged internals.
+# Do NOT add PostgreSQL, Redis, JWT, or LLM provider dependencies here.
+# Exact DuckDB / validation dependencies will be resolved after the DuckDB Security Feasibility Spike.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

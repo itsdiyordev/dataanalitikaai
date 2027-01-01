@@ -1,0 +1,84 @@
+# ==============================================================================
+# Autonomous AI Data Analyst Platform — Local Development Infrastructure
+# ==============================================================================
+# Services: PostgreSQL 18.7 and Redis 8.12.2 ONLY.
+# API, Taskiq Worker, Outbox Dispatcher, Analytics Worker, and Frontend remain
+# independent processes during local foundation development.
+#
+# Usage (from repository root, after copying .env.example to .env):
+#   docker compose --env-file .env -f infra/docker/compose.dev.yml up -d
+#   docker compose --env-file .env -f infra/docker/compose.dev.yml ps
+#   docker compose --env-file .env -f infra/docker/compose.dev.yml down
+#
+# NEVER run `down -v` during normal development; named volumes persist data.
+# ==============================================================================
+
+name: autonomous-data-analyst-dev
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    container_name: ada-dev-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18 official image stores PGDATA under /var/lib/postgresql/18/docker.
+      - ada_postgres_dev_data:/var/lib/postgresql
+    networks:
+      - ada_dev_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:8.12.2-alpine
+    container_name: ada-dev-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server
+        --bind 0.0.0.0
+        --protected-mode yes
+        --port 6379
+        --requirepass "$$REDIS_PASSWORD"
+        --appendonly yes
+        --appendfsync everysec
+        --save 60 1
+        --dir /data
+        --rename-command FLUSHALL ""
+        --rename-command FLUSHDB ""
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - ada_redis_dev_data:/data
+    networks:
+      - ada_dev_internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+networks:
+  ada_dev_internal:
+    name: ada_dev_internal
+    driver: bridge
+
+volumes:
+  ada_postgres_dev_data:
+    name: ada_postgres_dev_data
+  ada_redis_dev_data:
+    name: ada_redis_dev_data

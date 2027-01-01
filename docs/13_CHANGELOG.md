@@ -1,0 +1,397 @@
+# Журнал изменений документации (Changelog)
+
+## Autonomous AI Data Analyst Platform
+
+Все изменения версионируются без перенумерации ранее утвержденных/зафиксированных ID требований.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.5.1]` — 2027-01-01 (TASK 1.7.5.1 — GitHub Actions Workflow Validation & Security Hardening)
+
+> *Аудит `.github/workflows/ci.yml` официальными `actionlint v1.7.12` и `ShellCheck v0.12.0` (с проверкой SHA-256), YAML 1.2 валидация и изоляция CI Compose.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Изоляция CI Compose (`infra/docker/compose.ci.yml`):** вынесен одноразовый Compose-файл без фиксированных `name:` / `container_name:`, чтобы `down -v` никогда не затронул dev-тома `ada_postgres_dev_data` / `ada_redis_dev_data`. `compose.dev.yml` не изменялся.
+- **Shell (`SC2337`):** убран `pipefail`-гоночный `| grep -qx PONG` в `compose-validate` (заменен на захват `REDIS_PING` и `[ "${REDIS_PING}" = "PONG" ]`).
+- **Least privilege & expression hygiene:** добавлено `persist-credentials: false` на все 5 `actions/checkout`; все 7 `${{ ... }}` перенесены из `run:` в `env:`.
+- **Документация:** [39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md](./39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md), обновлены `docs/38` и `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.5]` — 2027-01-01 (TASK 1.7.5 — Linux CI Foundation & Automated Integration Testing)
+
+> *Создан GitHub Actions workflow `.github/workflows/ci.yml` для автоматической валидации и интеграционного тестирования на `ubuntu-24.04` (без CD, production deployment и новых бизнес-функций).*
+
+### Добавлено (Added)
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** 6 job (`compose-validate`, `api`, `taskiq-worker`, `outbox-dispatcher` с полным E2E `PG → Dispatcher → Redis → Taskiq Worker`, `frontend`, агрегатор `ci-required`), триггеры `pull_request` / `push(main)` / `workflow_dispatch`, `permissions: contents: read`, `concurrency`, pinned 40-символьные SHA для всех 6 actions (`git ls-remote`).
+- **Безопасность и изоляция:** эфемерные случайные пароли (`openssl rand -hex 24`, `::add-mask::`, `umask 077`, удаление в `always()`), раздельные `.venv` для `apps/api`, `workers/taskiq_worker` и `workers/outbox_dispatcher`, автоматическая проверка пустого списка `dependencies` у `workers/analytics_worker`, отсутствие `secrets.*` и `pull_request_target`.
+- **Отчетность и кэширование:** JUnit XML артефакты (`retention-days: 7`), санитизированные сводки в `$GITHUB_STEP_SUMMARY`, кэши `uv`, `pnpm`, `~/.cache/ms-playwright`.
+- **Документация:** [38_LINUX_CI_AND_AUTOMATED_TESTING.md](./38_LINUX_CI_AND_AUTOMATED_TESTING.md), обновлен `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.4.1]` — 2027-01-01 (TASK 1.7.4.1 — Redis Publish Outcome Classification & Retry Hardening)
+
+> *Аудит `redis-py==8.2.1` и консервативное усиление классификации исходов публикации в `TaskiqRedisPublisher` (без новых зависимостей, без изменения схемы БД и без старта бизнес-задач).*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Явное отключение скрытых повторов (`publisher.py`):** `retry_on_timeout=False`, `retry_on_error=[]`, `retry=redis.asyncio.retry.Retry(NoBackoff(), 0)` (без `UserWarning` и без дублирования внутри `redis-py`).
+- **Консервативная классификация исходов:** `RedisConnectionError`/`OSError`/`RedisError` после старта `kick()` переведены из `DEFINITE_FAILURE` в **`AMBIGUOUS_FAILURE`**; `AuthenticationError`/`ResponseError` явно классифицируются как **`DEFINITE_FAILURE` (`PUBLISH_REJECTED`)**; `asyncio.CancelledError` логируется как ambiguous и пробрасывается без глотания.
+- **Коды ошибок (`retry.py`):** добавлены `PUBLISH_VALIDATION_ERROR`, `PUBLISH_SERIALIZATION_ERROR`, `PUBLISH_REJECTED` (с сохранением обратной совместимости старых кодов).
+- **Тесты (`test_publish_outcome_hardening.py`):** 5 новых детерминированных fault-injection тестов (0 retries в пуле, реальный `XADD` + потерянный ответ `ConnectionError`/`TimeoutError`, реальный Redis `WRONGTYPE`, `CancelledError`).
+- **Документация:** [37_REDIS_PUBLISH_OUTCOME_SEMANTICS.md](./37_REDIS_PUBLISH_OUTCOME_SEMANTICS.md), обновлены `docs/36` и `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.4]` — 2027-01-01 (TASK 1.7.4 — Outbox Dispatcher: Redis Stream Publishing & At-Least-Once Handoff)
+
+> *Подключен Redis Stream транспорт к `workers/outbox_dispatcher/` и добавлена инфраструктурная проба `platform.transport_probe` в `workers/taskiq_worker/`. **Бизнес-задачи, `failed_jobs`/DLQ и Analytics Worker НЕ реализованы.***
+
+### Добавлено (Added)
+- **Канонический контракт:** `packages/contracts/schemas/outbox_transport_envelope.v1.json` и `examples/outbox_transport_envelope.v1.example.json`.
+- **Dispatcher (`workers/outbox_dispatcher/`):** зависимости `taskiq==0.13.0`, `taskiq-redis==1.2.4`, `redis==8.2.1`; модули `routing.py`, `transport.py`, `publisher.py` (`RedisStreamBroker.kick()` + `JSONFormatter`, `PUBLISHED`/`DEFINITE_FAILURE`/`AMBIGUOUS_FAILURE`), `runner.py` (batch heartbeat + graceful shutdown), `__main__.py` (`python -m outbox_dispatcher`).
+- **Repository (`repository.py`):** fenced `mark_published()` и `renew_lease()` (без воскрешения протухших аренд).
+- **Taskiq Worker (`tasks/diagnostics.py`):** инфраструктурная задача `platform.transport_probe` (`TransportEnvelopeV1`, без БД/Storage/LLM).
+- **E2E и failure-injection тесты:** `workers/outbox_dispatcher/tests/integration/test_outbox_e2e_redis.py` (PG → Dispatcher subprocess → Redis → Taskiq Worker subprocess, Redis unavailable, unsupported event type, PG failure after Redis accept → duplicate `outbox_event_id`, lost lease fencing, active batch lease renewal).
+- **Документация:** [36_OUTBOX_REDIS_PUBLISHING_AND_AT_LEAST_ONCE_HANDOFF.md](./36_OUTBOX_REDIS_PUBLISHING_AND_AT_LEAST_ONCE_HANDOFF.md).
+
+### Изменено (Changed)
+- `workers/taskiq_worker/src/taskiq_worker/broker.py`: исправлен дефолт `PickleSerializer` в `RedisAsyncResultBackend` → явный **`JSONSerializer()`** (строгий JSON по `ADR-003`).
+- `infra/postgres/01_create_outbox_dispatcher_role.sql`: добавлено ровно одно право `UPDATE (published_at)`.
+- `workers/outbox_dispatcher/{pyproject.toml,uv.lock,.env.example,README.md}`, `docs/35`, `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.3]` — 2027-01-01 (TASK 1.7.3 — Outbox Dispatcher: Claim & Lease Engine)
+
+> *Реализован независимый пакет `workers/outbox_dispatcher/` (PostgreSQL `FOR UPDATE SKIP LOCKED`, аренда с UUID-токеном, fencing, retry backoff, ограниченная роль БД). **Публикация в Redis / Taskiq и обновление `published_at` НЕ реализованы (ожидают TASK 1.7.4).***
+
+### Добавлено (Added)
+- **Независимый пакет (`workers/outbox_dispatcher/`):** `pyproject.toml`, `uv.lock`, `.env.example`, `README.md`, `src/outbox_dispatcher/{__init__,settings,logging_config,database,errors,retry,models,repository}.py` (`sqlalchemy==2.1.10`, `psycopg[binary]==3.3.11`, без Redis/Taskiq/FastAPI).
+- **SQL-роль наименьших привилегий:** `infra/postgres/01_create_outbox_dispatcher_role.sql` (`ada_outbox_dispatcher`, `SELECT` + `UPDATE` только 6 колонок доставки, без паролей).
+- **Тесты (`workers/outbox_dispatcher/tests/`):** `test_dispatcher_unit.py` (4) + `test_dispatcher_concurrency.py` (4 real-PG теста, включая 2 независимых OS-процесса `10+10=20`, over-provisioned workers, expired lease + stale fencing + retry, проверка ограниченной роли БД).
+- **Документация:** [35_OUTBOX_DISPATCHER_CLAIM_AND_LEASE_ENGINE.md](./35_OUTBOX_DISPATCHER_CLAIM_AND_LEASE_ENGINE.md), обновлен `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.2.1]` — 2027-01-01 (TASK 1.7.2.1 — Outbox Idempotency & Transaction Safety Hardening)
+
+> *Усиление контракта дубликатов и неизменяемости `OutboxEvent` (без изменения схемы/миграции `0001_create_outbox_events` и без старта TASK 1.7.3).*
+
+### Изменено и усилено (Changed / Hardened)
+- **`OutboxProducer.append_event(session, event)`:** удалены `OutboxDuplicateStrategy` и `RETURN_EXISTING` (устранен риск тихого коммита бизнес-изменения без нового Outbox-события). Любой дубликат `idempotency_key` теперь всегда поднимает `DuplicateOutboxEventError` (независимо от совпадения payload/метаданных).
+- **Неизменяемость (`models.py`, `errors.py`):** добавлен ORM-хук `before_update`, запрещающий изменение 9 полей идентичности/содержимого (`OutboxEventImmutableError`) при сохранении изменяемости 7 полей доставки.
+- **Тесты:** добавлены проверки всех 6 вариантов дубликатов/mismatch, конкурентный тест 2 бизнес-транзакций через `asyncio.Barrier(2)`, проверка `pg_indexes` для частичного уникального индекса, тест неизменяемости и изменяемости полей доставки.
+- **Документация:** [34_OUTBOX_IDEMPOTENCY_AND_TRANSACTION_SAFETY.md](./34_OUTBOX_IDEMPOTENCY_AND_TRANSACTION_SAFETY.md), обновлены `docs/33` и `README.md`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.2]` — 2027-01-01 (TASK 1.7.2 — Transactional Outbox: Schema & Producer)
+
+> *Реализованы таблица `outbox_events`, Alembic-миграция `0001_create_outbox_events`, контракт `OutboxEventEnvelope` и транзакционный `OutboxProducer`. **Outbox Dispatcher, публикация в Redis, `failed_jobs`/DLQ и бизнес-задачи НЕ реализованы.***
+
+### Добавлено (Added)
+- **Outbox (`apps/api/src/autonomous_data_analyst/infrastructure/outbox/`):** `errors.py`, `envelope.py` (frozen Pydantic v2, строгий JSON, лимит 64 KiB / глубина 8), `models.py` (`OutboxEvent`, PG `UUID`/`JSONB`/`TIMESTAMPTZ`, 7 check constraints, 4 индекса), `producer.py` (`OutboxProducer.append_event`, `INSERT ... ON CONFLICT DO NOTHING` в caller-owned `AsyncSession`).
+- **Alembic-миграция:** `apps/api/migrations/versions/0001_create_outbox_events.py` (реверсивная, без `create_all()`).
+- **Регистрация модели:** `infrastructure/database/model_registry.py` (явный импорт `OutboxEvent`).
+- **Тесты:** `tests/unit/test_outbox_envelope_and_unit.py` (22 теста) и `tests/integration/test_outbox_integration.py` (4 real-PG теста: миграция up/down/up + инспекция, атомарный commit/rollback + изоляция видимости, конкурентная идемпотентность 5× `asyncio.gather` + NULL-ключи, check constraints + санитизация ошибок).
+- **Документация:** [33_TRANSACTIONAL_OUTBOX_SCHEMA_AND_PRODUCER.md](./33_TRANSACTIONAL_OUTBOX_SCHEMA_AND_PRODUCER.md), обновлен `README.md`.
+
+### Изменено (Changed)
+- `apps/api/tests/unit/test_alembic_config.py`: проверка head `0001_create_outbox_events` и регистрации `outbox_events` в `MetaData`.
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.1.1]` — 2027-01-01 (TASK 1.7.1.1 — Redis Stream Recovery Pagination & PEL Integrity)
+
+> *Усиление пагинации `XAUTOCLAIM` и целостности PEL в `ReliableRedisStreamBroker` без новых зависимостей и без старта `Transactional Outbox`.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Пагинация курсора (`broker.py`):** общий курсор `autoclaim_cursor:{group}:{stream}` (TTL `3600s`) читается/обновляется под `autoclaim`-блокировкой, не продвигается при `RedisError`/невалидном ответе и удаляется при wrap-around на `"0-0"` (устранено голодание PEL при `>1000` свежих записей).
+- **Удаленные записи PEL (`result[2]`):** логирование `pending_entries_deleted_in_stream` (без избыточных `XACK`).
+- **Инвариант таймаутов (`settings.py`):** `REDIS_RECOVERY_LOCK_TIMEOUT_SECONDS >= REDIS_SOCKET_TIMEOUT_SECONDS`.
+- **Тесты (`test_recovery_pagination_and_pel.py`):** 4 новых теста (1150-записный PEL, `XDEL` без лишнего `XACK`, сохранение курсора при ошибках, битая запись без `b"data"`); всего **16** тестов в воркере и **87** в API.
+- **Документация:** [32_TASKIQ_DELIVERY_SEMANTICS.md](./32_TASKIQ_DELIVERY_SEMANTICS.md).
+
+---
+
+## `[0.1.0-dev-infra — TASK 1.7.1]` — 2027-01-01 (TASK 1.7.1 — Taskiq Delivery Semantics Audit & Hardening)
+
+> *Аудит исходного кода установленных `taskiq==0.13.0` и `taskiq-redis==1.2.4` и узкое исправление `RedisStreamBroker` без monkeypatching, без новых зависимостей и без старта `Transactional Outbox`.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **`ReliableRedisStreamBroker` (`workers/taskiq_worker/src/taskiq_worker/broker.py`):**
+  - Исправлено голодание `XAUTOCLAIM` при пустом `XREADGROUP` (восстановление теперь выполняется периодически и **без** прихода новых сообщений).
+  - Убран небезопасный `pipe.lock()` с `unacknowledged_lock_timeout=None` → неблокирующий `lock` с конечным TTL (`30s`), удерживаемый только на время `XAUTOCLAIM`.
+  - Безопасная обработка `XDEL`/trimmed записей (`msg is None` или нет `b"data"`).
+  - Явная политика `REDIS_CONSUMER_GROUP_START_ID="0"` (сообщения до первого создания группы не теряются; существующие группы не сбрасываются).
+- **Конфигурация (`settings.py`, `.env.example`):** добавлены `REDIS_CONSUMER_GROUP_START_ID`, `REDIS_PENDING_IDLE_TIMEOUT_MS`, `REDIS_RECOVERY_LOCK_TIMEOUT_SECONDS`, `REDIS_UNACKED_BATCH_SIZE`, `REDIS_RECOVERY_INTERVAL_SECONDS`.
+- **Тесты (`workers/taskiq_worker/tests/integration/test_delivery_semantics.py`):** 7 новых real-Redis интеграционных/subprocess тестов (падение до ACK без 2-го сообщения, позиция `"0"`, дубль на долгой задаче, истечение lock + 2 воркера, одиночное сообщение + exception ACK, graceful shutdown, обрыв Redis).
+- **Документация:** [32_TASKIQ_DELIVERY_SEMANTICS.md](./32_TASKIQ_DELIVERY_SEMANTICS.md), обновлен `README.md`.
+
+---
+
+## `[0.1.0-dev-infra]` — 2027-01-01 (TASK 1.7 — Development Infrastructure: Docker Compose, Redis & Taskiq Worker)
+
+> *Реализована локальная инфраструктура разработки: `compose.dev.yml`, менеджер Redis в API (с проверкой в `/health/ready`) и независимый `workers/taskiq_worker/` с диагностической задачей `platform.ping`. **`Transactional Outbox`, бизнес-задачи, Auth, Dataset Upload и изменения `analytics_worker`/Frontend НЕ вносились.***
+
+### Добавлено (Added)
+- **Docker Compose (`infra/docker/compose.dev.yml`):** `postgres:18.7-alpine` (volume на `/var/lib/postgresql`), `redis:8.12.2-alpine` (`requirepass`, AOF, `FLUSHALL`/`FLUSHDB` отключены, `REDISCLI_AUTH` healthcheck), сеть `ada_dev_internal`, бинд строго на `127.0.0.1`.
+- **Redis в API (`apps/api/src/autonomous_data_analyst/infrastructure/redis/`):** прямая зависимость `redis==8.2.1`, `RedisManager` (`aclose()` в `lifespan`), `check_redis_health()` с bounded timeout, `redact_redis_url()`.
+- **Независимый воркер (`workers/taskiq_worker/`):** собственные `pyproject.toml`, `uv.lock`, `.venv` (`taskiq==0.13.0`, `taskiq-redis==1.2.4`, `redis==8.2.1`, без `FastAPI`/`taskiq-fastapi`), `RedisStreamBroker` + диагностическая задача `platform.ping`.
+- **Тесты:** `apps/api/tests/{unit/test_redis_unit.py,integration/test_redis_integration.py}` (всего **87 passed**); `workers/taskiq_worker/tests/{unit/test_worker_unit.py,integration/test_worker_e2e.py}` (**5 passed**, включая реальный subprocess E2E с Redis Stream).
+- **Документация:** [31_DEVELOPMENT_INFRASTRUCTURE.md](./31_DEVELOPMENT_INFRASTRUCTURE.md), обновлены `workers/taskiq_worker/README.md`, `README.md`.
+
+### Изменено (Changed)
+- `apps/api/src/autonomous_data_analyst/bootstrap/{config,app,health}.py`: `REDIS_URL` (`SecretStr`), жизненный цикл `RedisManager`, `/health/ready` требует `database == "ok"` **и** `redis == "ok"` (`/health/live` остается независимым).
+- `.env.example`, `apps/api/.env.example`, `workers/taskiq_worker/.env.example`.
+- `apps/api/tests/integration/test_database_integration.py`: обновлена проверка PG-only readiness (`503`, когда Redis не настроен).
+
+---
+
+## `[0.1.0-storage-foundation — TASK 1.6.1]` — 2027-01-01 (TASK 1.6.1 — Storage Security & Cross-Process Cleanup Hardening)
+
+> *Фокусное усиление безопасности и межпроцессной очистки локального хранилища (без новых зависимостей, без изменения контрактов и без старта TASK 1.7).*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Межпроцессная блокировка (`local_filesystem.py`):** OS-блокировка на дескрипторе `.ada.tmp` (`fcntl.flock` на POSIX, `msvcrt.locking` на Windows; fail-closed на неизвестной ОС), удерживаемая **включая `os.link()`** (устранено окно между закрытием дескриптора и публикацией).
+- **Очистка `cleanup_stale_temp_files()`:** `O_NOFOLLOW` open → non-blocking lock → `os.fstat(fd)` (`S_ISREG` + `st_mtime`), unlink под `flock` на POSIX и безопасный unlink после закрытия на Windows (`PermissionError` → `skipped_active`).
+- **Битые symlink в `__init__`:** заменены проверки `.exists() and _is_reparse_or_symlink(...)` на безусловный `_is_reparse_or_symlink(...)`.
+- **Документация контракта (`ports/storage.py`):** явно описана семантика целостности `open_read()` и `iter_chunks()` (вкл. частичное чтение и закрытие).
+- **Тесты (8 новых, всего 80):** `tests/integration/test_storage_hardening.py` (реальные subprocess-тесты активных `nonempty`/`empty` писателей, crashed writer, частичного/закрытого `iter_chunks`, post-commit unlink failure, lock fail-closed, dangling symlink).
+- **Документация:** [30_STORAGE_SECURITY_HARDENING.md](./30_STORAGE_SECURITY_HARDENING.md), обновлен `README.md`.
+
+---
+
+## `[0.1.0-storage-foundation]` — 2027-01-01 (TASK 1.6 — Storage Infrastructure Implementation)
+
+> *Реализована только инфраструктура объектного хранения (`StorageBackend` + `LocalFilesystemStorageBackend`, stdlib Python 3.12+). Upload API, парсинг CSV/XLSX/Parquet, таблицы метаданных БД, S3-адаптер, MinIO и изменения Frontend/`analytics_worker` **не** вносились.*
+
+### Добавлено (Added)
+- **Порт (`apps/api/src/autonomous_data_analyst/ports/storage.py`):** `@runtime_checkable` `StorageBackend`, непрозрачный UUID `StorageObjectKey`, `StorageObjectMetadata`, `StorageCleanupResult`, иерархия безопасных `StorageError`.
+- **Локальный адаптер (`apps/api/src/autonomous_data_analyst/infrastructure/storage/`):** `LocalFilesystemStorageBackend` (`errors.py`, `models.py`, `integrity.py`, `local_filesystem.py`, `__init__.py` с `create_storage_backend()` и `get_storage_backend()`).
+  - Атомарная запись в той же директории (`.ada.tmp` → `fsync` → эксклюзивный `os.link()` без перезаписи → `unlink` → POSIX dir `fsync`).
+  - Потоковое чтение/запись по `STORAGE_CHUNK_SIZE_BYTES`, инкрементальный SHA-256 (`hmac.compare_digest`), лимит размера объекта.
+  - Защита от path traversal, symlink/junction и утечки физических путей; безопасная очистка только просроченных неактивных `.ada.tmp`.
+- **Тесты (30 новых, всего 72):** `tests/unit/test_storage_contracts_and_config.py` (22), `tests/integration/test_storage_local_filesystem.py` (8).
+- **Документация:** [29_STORAGE_FOUNDATION_IMPLEMENTATION.md](./29_STORAGE_FOUNDATION_IMPLEMENTATION.md).
+
+### Изменено (Changed)
+- `bootstrap/config.py`: добавлены `STORAGE_BACKEND`, `STORAGE_LOCAL_ROOT`, `STORAGE_MAX_OBJECT_SIZE_BYTES`, `STORAGE_TEMP_TTL_SECONDS`, `STORAGE_CHUNK_SIZE_BYTES` с проверкой запрещенных путей.
+- `bootstrap/app.py`: ленивая регистрация `app.state.storage_backend` без создания директорий и без удаления файлов при старте.
+- `apps/api/.env.example`, `README.md`.
+
+### Сохранено без изменений (Preserved)
+- Схемы БД, PostgreSQL-интеграция, `apps/web/`, `workers/analytics_worker/` не изменялись.
+
+---
+
+## `[0.1.0-db-foundation — TASK 1.5.1]` — 2027-01-01 (TASK 1.5.1 — PostgreSQL API Runtime Compatibility & Timeout Verification)
+
+> *Верификация runtime-совместимости API с реальным PostgreSQL `18.7-alpine` на Windows. Исходный код приложения, схемы БД и зависимости **не** изменялись (глобальная `WindowsSelectorEventLoopPolicy` сознательно не вводилась).*
+
+### Проверено (Verified)
+- **Причина несовместимости single-process на Windows (`Uvicorn 0.58.0`):** `asyncio_loop_factory(use_subprocess=False)` возвращает `ProactorEventLoop`, отклоняемый `Psycopg 3.3.11` (`InterfaceError`, `/health/ready` → `503`, `0` PG backends). При `--reload` (`use_subprocess=True`) выбирается `SelectorEventLoop` — `/health/ready` → `200 OK` с переиспользованием `1` PG backend.
+- **Graceful shutdown:** подтверждено через `CTRL_BREAK_EVENT` на обоих режимах (`forced=False`, `app_shutdown=True`, `0` PG backends после остановки `--reload`, без утечек пароля в ответах и логах).
+- **`DB_STATEMENT_TIMEOUT_MS`:** `15000` → `15s`; `1000` → `pg_sleep(0.2)` OK (`206ms`), `pg_sleep(3)` отменен `QueryCanceled` (`1003ms`), последующий `SELECT 1` успешен.
+- **Границы пула и очистка сессий:** `5×` ошибок `SELECT 1 / 0` → `checkedout=0`; `pool_size=2, max_overflow=1` → 4-е соединение получает `TimeoutError`.
+
+### Изменено (Changed)
+- `docs/28_DATABASE_FOUNDATION_IMPLEMENTATION.md`: добавлен раздел 7 с матрицей Windows Uvicorn runtime, проверкой `statement_timeout`, пула и рекомендованной командой разработки (`--reload`).
+- `README.md`: добавлено примечание об обязательности `--reload` на Windows при работе с PostgreSQL.
+
+---
+
+## `[0.1.0-db-foundation]` — 2027-01-01 (TASK 1.5 — PostgreSQL Database Foundation Implementation)
+
+> *Реализован только фундамент БД (`PostgreSQL 18.x`, `SQLAlchemy 2.1`, `Psycopg 3`, `Alembic`). Доменные ORM-модели, миграции схем, Auth, Redis, Taskiq, StorageBackend, DuckDB, Frontend и Docker Compose **не** вносились.*
+
+### Добавлено (Added)
+- **Зависимости `apps/api/`:** `sqlalchemy[asyncio]==2.1.10` (`greenlet==3.5.6`), `psycopg[binary]==3.3.11`, `alembic==1.20.1` (зафиксировано в `apps/api/uv.lock`).
+- **Инфраструктура БД (`apps/api/src/autonomous_data_analyst/infrastructure/database/`):** `base.py`, `engine.py`, `session.py`, `dependencies.py`, `health.py`, `model_registry.py`.
+- **Alembic:** `apps/api/alembic.ini` (без URL), `migrations/env.py` (async + `compare_type=True` + Windows `SelectorEventLoop`), `migrations/script.py.mako`, пустой `migrations/versions/.gitkeep`.
+- **Тесты (16 новых, всего 42):** `test_database_unit.py` (10), `test_alembic_config.py` (2), `test_database_integration.py` (4 — проверены против реального временного `postgres:18.7-alpine`).
+- **Документация:** [28_DATABASE_FOUNDATION_IMPLEMENTATION.md](./28_DATABASE_FOUNDATION_IMPLEMENTATION.md).
+
+### Изменено (Changed)
+- `bootstrap/config.py`: добавлены `DATABASE_URL` (`SecretStr`, строгая проверка `postgresql+psycopg://`) и параметры пула/таймаутов.
+- `bootstrap/app.py`: жизненный цикл `DatabaseManager` в `lifespan` с `dispose()` при остановке (без `create_all()`).
+- `bootstrap/health.py`: `/health/ready` выполняет реальный `SELECT 1` (`503`, если БД не настроена или недоступна); `/health/live` не зависит от БД.
+- `apps/api/.env.example`, `README.md`.
+
+### Сохранено без изменений (Preserved)
+- `OD-014` (PostgreSQL RLS) остается **`OPEN`**. Frontend (`apps/web/`) и изоляция `workers/analytics_worker/` не изменялись.
+
+---
+
+## `[0.1.0-web-foundation]` — 2027-01-01 (TASK 1.4 — Frontend Foundation Implementation)
+
+> *Реализован только фундамент Frontend (`apps/web/`). Бизнес-логика, Auth, загрузка датасетов, DuckDB, ECharts, AI-чат, изменения Backend и Docker **не** вносились.*
+
+### Добавлено (Added)
+- **Корневой pnpm workspace:** `package.json` (`packageManager: pnpm@12.31.0`), единый `pnpm-lock.yaml`, одобрены build-скрипты `@parcel/watcher` и `@swc/core`.
+- **Next.js 16 + Tailwind 4 + shadcn/ui:** `next.config.ts`, `postcss.config.mjs`, `eslint.config.mjs`, `components.json`, `src/app/globals.css` (OKLCH light/dark токены), 11 UI-примитивов в `src/components/ui/`.
+- **Локализация (`next-intl`, конвенция Next.js 16 `src/proxy.ts`):** `en` (default) и `ru` словари, маршрутизация `/[locale]/{dashboard,datasets,analysis,reports,settings}`, `loading.tsx`, `error.tsx`, `not-found.tsx`.
+- **Application Shell и состояния:** `AppShell`, `AppSidebar` (desktop + mobile `Sheet`), `AppTopbar`, `PageHeader`, `LanguageSwitcher`, `ThemeSwitcher`, `ThemeProvider`, `StateViews`.
+- **API-клиент:** `src/lib/api/{client,types,index}.ts` (контракт `docs/22`, timeout/abort, `X-Request-Id`), `apps/web/.env.example`.
+- **Тесты:** Vitest (`tests/unit/`, 9 тестов) и Playwright Chromium (`tests/e2e/foundation.spec.ts`, 5 тестов).
+- **Документация:** [27_FRONTEND_FOUNDATION_IMPLEMENTATION.md](./27_FRONTEND_FOUNDATION_IMPLEMENTATION.md).
+
+### Изменено (Changed)
+- Выровнены peer dependencies: `eslint@9.39.5` и `typescript@5.9.3` (`No peer dependency issues found`).
+- Заменен `useEffect setMounted` на `useSyncExternalStore` в `ThemeSwitcher.tsx` и `SettingsControls.tsx` (React 19 / ESLint compliance).
+- Обновлен `README.md`.
+
+### Сохранено без изменений (Preserved)
+- Backend (`apps/api/`), `workers/`, `docs/00`–`26` и все ADR не изменялись.
+
+---
+
+## `[0.1.0-api-foundation — TASK 1.3.1]` — 2027-01-01 (TASK 1.3.1 — Starlette TestClient Deprecation Cleanup)
+
+### Изменено (Changed)
+- Добавлен `httpx2==2.18.4` (транзитивно `httpcore2==2.18.4`, `truststore==0.10.5`) в группу `dev` в `apps/api/pyproject.toml` и обновлен `apps/api/uv.lock` (без добавления в runtime dependencies и без обновления FastAPI/Starlette/Pydantic).
+- Устранено предупреждение `StarletteDeprecationWarning` при запуске `pytest` (`0 warnings`).
+- Обновлен [26_BACKEND_FOUNDATION_IMPLEMENTATION.md](./26_BACKEND_FOUNDATION_IMPLEMENTATION.md).
+
+---
+
+## `[0.1.0-api-foundation]` — 2027-01-01 (TASK 1.3 — Backend Foundation Implementation)
+
+> *Реализован только фундамент FastAPI (`apps/api/`). Бизнес-модули, Auth, PostgreSQL, Redis, Taskiq, DuckDB, LLM, Frontend и Docker **не** реализованы.*
+
+### Добавлено (Added)
+- **Backend-фундамент (`apps/api/src/autonomous_data_analyst/`):** `main.py`, `bootstrap/{app,config,logging,middleware,error_handlers,health}.py`, минимальные `shared/__init__.py` и `ports/__init__.py`.
+- **Конфигурация и lockfile:** обновлен `apps/api/pyproject.toml` (Hatchling, PEP 621, Ruff, pytest, mypy strict), сгенерирован `apps/api/uv.lock`, добавлен `apps/api/.env.example`.
+- **Тесты (26 tests):** `tests/unit/{test_config,test_logging}.py`, `tests/integration/{test_app_and_health,test_middleware_and_errors}.py`.
+- **Документация:** [26_BACKEND_FOUNDATION_IMPLEMENTATION.md](./26_BACKEND_FOUNDATION_IMPLEMENTATION.md).
+
+### Изменено (Changed)
+- Обновлен `README.md` (статус Task 1.3, команды локального запуска и проверок backend, ссылка на `docs/26`).
+
+### Сохранено без изменений (Preserved)
+- Все требования, ADR и документы `docs/00`–`25`, а также изоляция `workers/analytics_worker/` не изменялись.
+
+---
+
+## `[v1.1.0-arch-draft — TASK 1.2]` — 2027-01-01 (TASK 1.2 — Repository Structure & Project Initialization)
+
+> *Инициализация структуры монорепозитория и конфигураций. Бизнес-логика, UI-страницы, API-эндпоинты, миграции БД, Dockerfile и Docker Compose **не** создавались.*
+
+### Добавлено (Added)
+- **Структура каталогов (38 каталогов с `.gitkeep`):** `apps/api/`, `apps/web/`, `workers/{taskiq_worker,outbox_dispatcher,analytics_worker}/`, `packages/contracts/{schemas,examples}/`, `infra/{docker,scripts}/`, `scripts/`, `tests/{e2e,security,fixtures}/`, `.github/workflows/`.
+- **Корневые конфигурации:** `.gitignore`, `.gitattributes`, `.editorconfig`, `.env.example` (несекретный шаблон), `pnpm-workspace.yaml`.
+- **Манифесты пакетов без установки зависимостей:** `apps/api/pyproject.toml`, `workers/analytics_worker/pyproject.toml` (изолированный!), `apps/web/package.json`, `apps/web/tsconfig.json`.
+- **Документация границ и соглашений:** `CONTRIBUTING.md`, `docs/25_REPOSITORY_STRUCTURE_AND_CONVENTIONS.md`, `workers/*/README.md`, `packages/contracts/README.md`.
+
+### Изменено (Changed)
+- Обновлен `README.md` (навигация по `CONTRIBUTING.md` и `docs/25`, статус Task 1.2, заметка об отсутствии `git`/`python`/`uv`/`node`/`pnpm` в локальном PATH).
+
+### Сохранено без изменений (Preserved)
+- Все 41 документ `docs/00`–`24`, `ADR-001`–`ADR-008` и 8 диаграмм полностью сохранены; ID требований и статусы ADR/OD не изменялись.
+
+---
+
+## `[v1.1.0-arch-draft]` — 2027-01-01 (TASK 1.1 — Complete System Architecture Design)
+
+> *Архитектурная документация Phase 1.1. Код приложения, миграции БД, Dockerfile и Docker Compose **не** создавались.*
+
+### Добавлено (Added)
+- **9 архитектурных документов:**
+  - `docs/16_SYSTEM_ARCHITECTURE.md`
+  - `docs/17_BACKEND_COMPONENT_DESIGN.md`
+  - `docs/18_FRONTEND_ARCHITECTURE.md`
+  - `docs/19_DATABASE_AND_DATA_ARCHITECTURE.md`
+  - `docs/20_AI_AND_ANALYTICS_ARCHITECTURE.md`
+  - `docs/21_SECURITY_ARCHITECTURE.md`
+  - `docs/22_API_AND_INTERNAL_CONTRACTS.md`
+  - `docs/23_DEPLOYMENT_ARCHITECTURE.md`
+  - `docs/24_ARCHITECTURE_TRACEABILITY_MATRIX.md`
+- **8 Mermaid-диаграмм** в `docs/architecture/diagrams/`:
+  - `01_c4_system_context.md`, `02_c4_container_architecture.md`, `03_backend_component_architecture.md`, `04_data_flow_architecture.md`, `05_ai_analysis_sequence.md`, `06_transactional_outbox_sequence.md`, `07_security_boundary_diagram.md`, `08_deployment_architecture.md`.
+
+### Изменено (Changed)
+- Обновлен `README.md` (навигация по `docs/16`–`24` и диаграммам, статус Task 1.1).
+
+### Сохранено без изменений (Preserved)
+- Утвержденный продуктовый baseline Phase 0 (`v1.0.0-baseline`) и все идентификаторы `FR`/`AC`/`AIR`/`SEC`/`NFR`/`UXR`/`KPI`/`MOD`/`OD`/`ADR`/`RSK` не изменялись.
+- Открытые решения (`OD-005`, `OD-006`, `OD-008`, `OD-010`, `OD-011`, `OD-013`, `OD-014`) остались `OPEN`.
+
+---
+
+## `[v1.0.0-baseline]` — 2026-12-25 (TASK 0.3 — Project Owner Sign-Off & Final Documentation Baseline)
+
+> *Это версия утвержденной документации Phase 0, **не** релиз программного обеспечения.*
+
+### Утверждения владельца проекта (Approved Decisions)
+- Создан [15_OWNER_DECISIONS_AND_SIGNOFF.md](./15_OWNER_DECISIONS_AND_SIGNOFF.md).
+- **`APPROVED` (`OD-001`, `OD-002`, `OD-003`, `OD-004`, `OD-007`, `OD-009`, `OD-012`)**; соответствующие `ADR-001`–`ADR-006` переведены в статус **`ACCEPTED`**.
+- **`ADR-007` и `ADR-008`** переведены в статус **`ACCEPTED (PARTIAL SCOPE)`** — `OD-006` (технология Python sandbox) и `OD-008` (политика многолистовых XLSX) явно оставлены **`OPEN`**.
+- Сохранены открытыми решения будущих фаз: `OD-005`, `OD-006`, `OD-008`, `OD-010`, `OD-011`, `OD-013`, `OD-014`.
+
+### Инженерные и security-улучшения (Added / Refined)
+- Добавлены **`SEC-028`** (`Isolated DuckDB Query Execution` — выделенный `Analytics Worker`, `non-root`, без сети, ограниченный `read-only` mount, квоты CPU/RAM/time; gate для M2) и **`AC-SEC-028`**.
+- В `ADR-007` и `05_MVP_SCOPE_AND_RELEASE_PLAN.md` добавлен обязательный **DuckDB Security Feasibility Spike** (Phase 1/2) для проверки совместимости `enable_external_access=false` с доверенным чтением Parquet.
+- В `ADR-003` и `FR-092` добавлена надежная диспетчеризация фоновых задач (**transactional outbox** / reconciliation).
+- В `ADR-005` добавлены требования надежности хранения (atomic writes, temp locations, safe finalization, SHA-256 checksums, integrity verification, orphan cleanup, safe deletion, storage quotas).
+- В `ADR-004` и `FR-058` добавлена версионируемость **`ChartSpec` (`schema_version`)** с обратной интерпретируемостью и запретом JS/HTML.
+- В `ADR-008` и `AIR-009` усилено версионирование артефактов (исторические анализы никогда не переключаются молча на новую версию датасета).
+- В `01_PRD` (раздел `7.1`) добавлена roadmap-секция AI Engineering Improvements (Prompt Registry, LLM Cost Ledger, Query Complexity Estimator, AI Regression Evaluation, Model/Prompt Comparison, Cost-Aware Model Routing) без переноса в M1.
+
+### Исправленные устаревшие метаданные и диапазоны (Fixed)
+- `README.md`: `90 FR → 93 FR`, `90 AC-FR → 93 AC-FR`, `24 SEC → 28 SEC`, `RSK-001–RSK-014 → RSK-001–RSK-016`, обновлены статусы ADR и Phase 0.
+- `01_PRD`: ссылки обновлены на `FR-001`–`FR-093` и `SEC-001`–`SEC-028`.
+- `02_SRS`: главный заголовок `FR-001`–`FR-093`, ссылка на `SEC-001`–`SEC-028` / `AC-SEC-001`–`AC-SEC-028`.
+- `07_AC`: заголовок `AC-FR-001`–`AC-FR-093` и `AC-SEC-001`–`AC-SEC-028`.
+- `ADR-001`: исправлено `46 P0 → 48 P0 FR`.
+- `09_PRODUCT_RISKS_AND_OPEN_DECISIONS.md`: заголовок `RSK-001`–`RSK-016`.
+- Все текущие заголовки версий обновлены до `v1.0.0-baseline`; исторические записи `[0.2.0-draft]` и `[0.1.0-draft]` сохранены без изменений.
+
+---
+
+## `[0.2.0-draft]` — 2026-12-25 (TASK 0.2 — Documentation Review, ADRs & Baseline Refinement)
+
+### Добавлено (Added)
+- **8 предлагаемых ADR** в `docs/architecture/adr/` (все со статусом `PROPOSED / PENDING OWNER APPROVAL`):
+  - `ADR-001-mvp-scope.md` (`OD-001`: M1 Core + M2 AI v1.0)
+  - `ADR-002-authentication.md` (`OD-002`: Application-managed auth, Argon2id, JWT, hashed refresh rotation, OIDC-ready)
+  - `ADR-003-task-queue.md` (`OD-003`: Taskiq + Redis, retries/backoff/idempotency/graceful shutdown/DLQ)
+  - `ADR-004-visualization.md` (`OD-004`: Apache ECharts + канонический `ChartSpec`, без Plotly в MVP)
+  - `ADR-005-file-storage.md` (`OD-007`: Local Filesystem Storage Adapter + будущий S3-compatible адаптер, без MinIO community)
+  - `ADR-006-localization.md` (`OD-012`: EN default + RU перевод, AI отвечает на языке пользователя)
+  - `ADR-007-analytical-execution-security.md` (`OD-006`/`OD-009`: DuckDB lockdown + gated Python sandbox)
+  - `ADR-008-dataset-storage-and-versioning.md` (`OD-007`/`OD-008`/`OD-009`: неизменяемые Parquet `dataset_version` + неразрушающая очистка)
+- **Новые документы ревью и готовности:**
+  - `docs/11_CROSS_DOCUMENT_CONSISTENCY_REVIEW.md`
+  - `docs/12_REQUIREMENTS_TRACEABILITY_REPORT.md`
+  - `docs/13_CHANGELOG.md`
+  - `docs/14_PHASE_0_COMPLETION_CHECKLIST.md`
+- **Новые требования (без перенумерации `FR-001`–`FR-090` / `SEC-001`–`SEC-024`):**
+  - `FR-091` (Localization EN default + RU, P0)
+  - `FR-092` (Dead-letter / failed jobs + graceful shutdown worker, P0)
+  - `FR-093` (Audit log tamper-evident integrity verification, P1)
+  - `SEC-025` (Лимиты строк/колонок, коэффициент распаковки, изоляция парсера, без макросов, P0)
+  - `SEC-026` (DuckDB function/extension/filesystem lockdown, P0)
+  - `SEC-027` (Tamper-evident hash-chain и честная оговорка о DBA/superuser, P1)
+  - `RSK-015` (Модификация аудита DBA/superuser), `RSK-016` (Ограничения single-host local storage)
+- **Индивидуальные проверяемые критерии в `07_ACCEPTANCE_CRITERIA.md`:** `AC-FR-091`–`AC-FR-093`, `AC-AIR-001`–`AC-AIR-012`, `AC-SEC-001`–`AC-SEC-027`, плюс матрица верификации `NFR`/`UXR`/`KPI`.
+
+### Изменено (Changed)
+- Пересмотрена рекомендация `OD-007` (удален MinIO community как основа по умолчанию; заменен на Local Filesystem Storage Adapter + будущий S3-compatible адаптер).
+- Заменены формулировки «неизменяемый / immutable» для Audit Logs на **append-only и tamper-evident** с честной оговоркой о DBA/superuser.
+- Устранена циклическая зависимость `MOD-25 ↔ MOD-26` в `04_FUNCTIONAL_MODULE_CATALOG.md`.
+- Устранена форвардная зависимость `FR-055` (Phase 3) от `FR-050` (Phase 4 sandbox) в `02_SRS`.
+- Расширены `AIR-009` и `NFR-035` до полного набора из 13 доказательных полей (Evidence & Reproducibility).
+- Закрыты все 21 пробела ссылок `FR` в `US-001`–`US-026` (`03_USER_ROLES_AND_USER_STORIES.md`).
+- В `05_MVP_SCOPE_AND_RELEASE_PLAN.md` явно перечислены все **48** требований `P0` и усилены Phase Gates 0–6 (с явным порядком зависимостей и правилом «наличие кода ≠ завершение фазы»).
+- В `09_PRODUCT_RISKS_AND_OPEN_DECISIONS.md` все предложенные CTO решения явно помечены как **`PROPOSED — PENDING OWNER APPROVAL`**.
+- Обновлены `README.md`, `00_PROJECT_CHARTER.md`, `01_PRD`, `06_NFR`, `10_PRODUCT_GLOSSARY.md`.
+
+### Не изменено (Preserved)
+- Все исходные ID `FR-001`–`FR-090`, `NFR-001`–`NFR-036`, `AIR-001`–`AIR-012`, `SEC-001`–`SEC-024`, `UXR-001`–`UXR-014`, `KPI-001`–`KPI-012`, `MOD-01`–`MOD-30`, `ROLE-01`–`ROLE-05`, `US-001`–`US-026`, `ERR-01`–`ERR-09`, `ASM-001`–`ASM-010`, `OD-001`–`OD-014`, `RSK-001`–`RSK-014` сохранены без перенумерации.
+- Код приложения, зависимости, БД и Dockerfile **не создавались**.
+
+---
+
+## `[0.1.0-draft]` — 2026-12-25 (TASK 0.1 — Initial Discovery & PRD Baseline)
+- Создана первичная документационная структура (`README.md`, `docs/00`–`docs/10`).

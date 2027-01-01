@@ -1,0 +1,110 @@
+{
+  "metadata": {
+    "title": "Autonomous AI Data Analyst",
+    "description": "Фундамент рабочего пространства доказательной AI-аналитики данных."
+  },
+  "brand": {
+    "name": "Autonomous AI",
+    "subtitle": "Data Analyst"
+  },
+  "nav": {
+    "dashboard": "Обзор",
+    "datasets": "Датасеты",
+    "analysis": "Анализ",
+    "reports": "Отчеты",
+    "settings": "Настройки",
+    "openMenu": "Открыть меню навигации",
+    "closeMenu": "Закрыть меню навигации",
+    "sidebarLabel": "Основная навигация",
+    "breadcrumbLabel": "Навигационная цепочка"
+  },
+  "topbar": {
+    "searchPlaceholder": "Поиск по рабочему пространству (скоро)",
+    "searchLabel": "Поиск по рабочему пространству",
+    "languageLabel": "Язык",
+    "themeLabel": "Тема",
+    "avatarLabel": "Заглушка аккаунта",
+    "avatarFallback": "Г",
+    "guestNote": "Аутентификация еще не настроена"
+  },
+  "theme": {
+    "light": "Светлая",
+    "dark": "Темная",
+    "system": "Системная"
+  },
+  "language": {
+    "en": "English",
+    "ru": "Русский"
+  },
+  "badges": {
+    "foundation": "Фундамент",
+    "plannedM1": "Запланировано · M1",
+    "plannedM2": "Запланировано · M2",
+    "plannedPhase5": "Запланировано · Phase 5",
+    "unavailable": "Пока недоступно"
+  },
+  "dashboard": {
+    "title": "Обзор рабочего пространства",
+    "subtitle": "Фундамент фронтенда активен. Подключение датасетов и AI-сценариев появится на следующих вехах.",
+    "gettingStartedTitle": "Начало работы с платформой",
+    "gettingStartedDescription": "Датасеты еще не подключены. Загрузка и профилирование запланированы на Milestone M1, а доказательный AI SQL-анализ — на Milestone M2.",
+    "inspectDatasets": "Статус раздела «Датасеты»",
+    "inspectAnalysis": "План раздела «Анализ»",
+    "cards": {
+      "datasetsTitle": "Датасеты",
+      "datasetsDescription": "Загрузка CSV, Parquet и XLSX с валидацией, профилированием и проверкой качества.",
+      "datasetsStatus": "Датасеты не загружены",
+      "analysisTitle": "AI-анализ",
+      "analysisDescription": "Валидированное read-only планирование DuckDB SQL, проверка результатов и панель Evidence.",
+      "analysisStatus": "Отключено до M2",
+      "reportsTitle": "Отчеты и экспорт",
+      "reportsDescription": "Сохраненные анализы, безопасный экспорт CSV/JSON и отчеты по расписанию.",
+      "reportsStatus": "Перенесено в будущую фазу"
+    }
+  },
+  "datasets": {
+    "title": "Датасеты",
+    "subtitle": "Граница модулей управления датасетами и профилирования (FEM-03 – FEM-05).",
+    "emptyTitle": "Управление датасетами пока не реализовано",
+    "emptyDescription": "Загрузка файлов, валидация, нормализация в Parquet, профилирование и отчеты качества запланированы на Milestone M1. В TASK 1.4 загрузка отключена."
+  },
+  "analysis": {
+    "title": "Рабочее пространство анализа",
+    "subtitle": "Граница доказательного AI-анализа (FEM-06 – FEM-12).",
+    "emptyTitle": "AI-анализ станет доступен в Milestone M2",
+    "emptyDescription": "Классификация намерений, планирование запросов, SQLGlot AST-валидация, изолированное выполнение DuckDB, проверка результатов и версионируемый ChartSpec пока не активны. Запросы к AI в TASK 1.4 не выполняются."
+  },
+  "reports": {
+    "title": "Отчеты",
+    "subtitle": "Граница экспорта и конструктора отчетов.",
+    "emptyTitle": "Отчеты появятся в будущей фазе",
+    "emptyDescription": "Базовый экспорт анализов запланирован после MVP (P1), а многосекционный Report Builder с расписанием — на Phase 5."
+  },
+  "settings": {
+    "title": "Настройки",
+    "subtitle": "Только базовые настройки оформления и языка интерфейса.",
+    "appearanceTitle": "Оформление",
+    "appearanceDescription": "Выберите тему интерфейса. Настройка сохраняется в этом браузере.",
+    "languageTitle": "Язык интерфейса",
+    "languageDescription": "Английский — язык по умолчанию. Переключение сохраняет текущий маршрут, где это возможно.",
+    "deferredTitle": "Отложенные настройки",
+    "deferredDescription": "Аутентификация, управление сессиями, RBAC организаций, ключи LLM-провайдеров и квоты не реализованы в TASK 1.4."
+  },
+  "states": {
+    "loading": "Загрузка раздела...",
+    "errorTitle": "Произошла ошибка",
+    "errorDescription": "Не удалось безопасно отобразить страницу. Попробуйте повторить попытку.",
+    "retry": "Повторить",
+    "notFoundTitle": "Страница не найдена",
+    "notFoundDescription": "Запрошенный маршрут не существует в этом рабочем пространстве.",
+    "backToDashboard": "Вернуться к обзору",
+    "apiUnavailableTitle": "API недоступен",
+    "apiUnavailableDescription": "Не удалось связаться с сервером FastAPI. Убедитесь, что локальный сервер запущен.",
+    "networkErrorTitle": "Ошибка сети",
+    "networkErrorDescription": "Произошел сбой соединения при обращении к серверу.",
+    "unauthorizedTitle": "Требуется вход",
+    "unauthorizedDescription": "Сценарии аутентификации запланированы на следующую задачу и пока не активны.",
+    "comingSoonTitle": "Скоро появится",
+    "comingSoonDescription": "Эта возможность предусмотрена дорожной картой и намеренно отключена."
+  }
+}

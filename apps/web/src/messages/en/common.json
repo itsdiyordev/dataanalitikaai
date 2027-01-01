@@ -1,0 +1,110 @@
+{
+  "metadata": {
+    "title": "Autonomous AI Data Analyst",
+    "description": "Evidence-based autonomous data analytics workspace foundation."
+  },
+  "brand": {
+    "name": "Autonomous AI",
+    "subtitle": "Data Analyst"
+  },
+  "nav": {
+    "dashboard": "Dashboard",
+    "datasets": "Datasets",
+    "analysis": "Analysis",
+    "reports": "Reports",
+    "settings": "Settings",
+    "openMenu": "Open navigation menu",
+    "closeMenu": "Close navigation menu",
+    "sidebarLabel": "Main navigation",
+    "breadcrumbLabel": "Breadcrumb"
+  },
+  "topbar": {
+    "searchPlaceholder": "Search workspace (coming soon)",
+    "searchLabel": "Workspace search",
+    "languageLabel": "Language",
+    "themeLabel": "Theme",
+    "avatarLabel": "Account placeholder",
+    "avatarFallback": "G",
+    "guestNote": "Auth not configured yet"
+  },
+  "theme": {
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "language": {
+    "en": "English",
+    "ru": "Русский"
+  },
+  "badges": {
+    "foundation": "Foundation",
+    "plannedM1": "Planned · M1",
+    "plannedM2": "Planned · M2",
+    "plannedPhase5": "Planned · Phase 5",
+    "unavailable": "Not available yet"
+  },
+  "dashboard": {
+    "title": "Workspace Overview",
+    "subtitle": "Frontend foundation is active. Connect datasets and AI workflows in upcoming milestones.",
+    "gettingStartedTitle": "Get started with your workspace",
+    "gettingStartedDescription": "No datasets are connected yet. Upload and profiling workflows will arrive in Milestone M1, followed by evidence-based AI SQL analysis in Milestone M2.",
+    "inspectDatasets": "View Datasets status",
+    "inspectAnalysis": "View Analysis roadmap",
+    "cards": {
+      "datasetsTitle": "Datasets",
+      "datasetsDescription": "CSV, Parquet, and XLSX ingestion with validation, profiling, and quality checks.",
+      "datasetsStatus": "No datasets uploaded",
+      "analysisTitle": "AI Analysis",
+      "analysisDescription": "Validated read-only DuckDB SQL planning, result verification, and evidence panels.",
+      "analysisStatus": "Disabled until M2",
+      "reportsTitle": "Reports & Exports",
+      "reportsDescription": "Saved analyses, safe CSV/JSON exports, and scheduled multi-section reports.",
+      "reportsStatus": "Deferred to later phase"
+    }
+  },
+  "datasets": {
+    "title": "Datasets",
+    "subtitle": "Dataset management and automated profiling boundary (FEM-03 to FEM-05).",
+    "emptyTitle": "Dataset management is not implemented yet",
+    "emptyDescription": "File uploads, validation, Parquet normalization, profiling, and data quality reports are scheduled for Milestone M1. No upload controls are active in TASK 1.4."
+  },
+  "analysis": {
+    "title": "Analysis Workspace",
+    "subtitle": "Evidence-based AI analysis workspace boundary (FEM-06 to FEM-12).",
+    "emptyTitle": "AI analysis will be available in Milestone M2",
+    "emptyDescription": "Intent classification, query planning, SQLGlot AST validation, isolated DuckDB execution, result validation, and versioned ChartSpec rendering are not active yet. No AI requests are made in TASK 1.4."
+  },
+  "reports": {
+    "title": "Reports",
+    "subtitle": "Saved exports and scheduled report builder boundary.",
+    "emptyTitle": "Reports are coming in a future phase",
+    "emptyDescription": "Basic analysis exports are planned as post-MVP (P1), and the multi-section Report Builder with scheduling is planned for Phase 5."
+  },
+  "settings": {
+    "title": "Settings",
+    "subtitle": "Foundation-level appearance and language preferences only.",
+    "appearanceTitle": "Appearance",
+    "appearanceDescription": "Select how the interface looks. Your preference persists in this browser.",
+    "languageTitle": "Interface Language",
+    "languageDescription": "English is the default language. Switching preserves the current route when possible.",
+    "deferredTitle": "Deferred Settings",
+    "deferredDescription": "Authentication, session management, organization RBAC, LLM provider keys, and workspace quotas are not implemented in TASK 1.4."
+  },
+  "states": {
+    "loading": "Loading workspace view...",
+    "errorTitle": "Something went wrong",
+    "errorDescription": "The view could not be rendered safely. Please try again.",
+    "retry": "Try again",
+    "notFoundTitle": "Page not found",
+    "notFoundDescription": "The requested route does not exist in this workspace.",
+    "backToDashboard": "Back to Dashboard",
+    "apiUnavailableTitle": "API unavailable",
+    "apiUnavailableDescription": "The FastAPI backend could not be reached. Ensure the local server is running.",
+    "networkErrorTitle": "Network error",
+    "networkErrorDescription": "A connection error occurred while communicating with the server.",
+    "unauthorizedTitle": "Authentication required",
+    "unauthorizedDescription": "Sign-in workflows are scheduled for a later task and are not active yet.",
+    "comingSoonTitle": "Coming soon",
+    "comingSoonDescription": "This capability is planned in the roadmap and is intentionally disabled."
+  }
+}

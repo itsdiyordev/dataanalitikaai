@@ -1,0 +1,79 @@
+# ==============================================================================
+# Autonomous AI Data Analyst Platform — Disposable CI Infrastructure (TASK 1.7.5.1)
+# ==============================================================================
+# Purpose: Isolated, ephemeral PostgreSQL 18.7 and Redis 8.12.2 for CI runs.
+#
+# Safety properties vs infra/docker/compose.dev.yml:
+#   - NO top-level `name:` (respects `-p <project>` strictly).
+#   - NO `container_name:` (allows parallel isolated runs on one host).
+#   - NO explicit `networks.<k>.name` or `volumes.<k>.name`:
+#       `docker compose -p <ci-project> -f infra/docker/compose.ci.yml down -v`
+#       can NEVER delete developer volumes (`ada_postgres_dev_data`, `ada_redis_dev_data`).
+#
+# Local development continues to use infra/docker/compose.dev.yml unchanged.
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in ephemeral CI env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in ephemeral CI env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in ephemeral CI env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18 official image stores PGDATA under /var/lib/postgresql/18/docker.
+      # Project-scoped volume (no fixed `name:`) — safe for `down -v`.
+      - postgres_ci_data:/var/lib/postgresql
+    networks:
+      - ci_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:8.12.2-alpine
+    restart: "no"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in ephemeral CI env}
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server
+        --bind 0.0.0.0
+        --protected-mode yes
+        --port 6379
+        --requirepass "$$REDIS_PASSWORD"
+        --appendonly yes
+        --appendfsync everysec
+        --save 60 1
+        --dir /data
+        --rename-command FLUSHALL ""
+        --rename-command FLUSHDB ""
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      # Project-scoped volume (no fixed `name:`) — safe for `down -v`.
+      - redis_ci_data:/data
+    networks:
+      - ci_internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+networks:
+  ci_internal:
+    driver: bridge
+
+volumes:
+  postgres_ci_data:
+  redis_ci_data:

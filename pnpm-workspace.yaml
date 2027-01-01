@@ -1,0 +1,12 @@
+packages:
+  - "apps/web"
+
+allowBuilds:
+  "@parcel/watcher": true
+  "@swc/core": true
+
+onlyBuiltDependencies:
+  - "@parcel/watcher"
+  - "@swc/core"
+  - "esbuild"
+

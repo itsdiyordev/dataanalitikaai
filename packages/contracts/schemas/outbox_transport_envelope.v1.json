@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autonomous-data-analyst.local/contracts/outbox_transport_envelope.v1.json",
+  "title": "OutboxTransportEnvelope v1",
+  "description": "Canonical versioned JSON transport contract handed off from Outbox Dispatcher to Taskiq Worker via Redis Streams (TASK 1.7.4). Contains metadata and references only — never datasets, secrets, or database credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "outbox_event_id",
+    "event_type",
+    "schema_version",
+    "aggregate_type",
+    "aggregate_id",
+    "created_at",
+    "correlation_id",
+    "payload"
+  ],
+  "properties": {
+    "outbox_event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Stable Outbox event identity preserved across every transport publish attempt."
+    },
+    "event_type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+      "maxLength": 128
+    },
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+(\\.\\d+)?$",
+      "maxLength": 32
+    },
+    "aggregate_type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "maxLength": 64
+    },
+    "aggregate_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Timezone-aware ISO-8601 UTC timestamp of original Outbox event creation."
+    },
+    "correlation_id": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "maxLength": 128
+    },
+    "payload": {
+      "type": "object",
+      "description": "Strictly JSON-serializable metadata/reference object (max 65536 UTF-8 bytes)."
+    }
+  }
+}

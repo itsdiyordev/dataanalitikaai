@@ -1,0 +1,78 @@
+# Environment & Secrets (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+
+# Node.js / pnpm / Next.js
+node_modules/
+.next/
+out/
+.turbo/
+.pnpm-store/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local Databases, Storage Artifacts & Temp Uploads
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.dump
+*.sql.gz
+/storage/
+/app_storage/
+/staging/
+/uploads/
+/tmp/
+/temp/
+*.tmp
+
+# Logs & OS Artifacts
+/logs/
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE / Editor temporary files
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Test Reports (Playwright, etc.)
+playwright-report/
+test-results/
+blob-report/
