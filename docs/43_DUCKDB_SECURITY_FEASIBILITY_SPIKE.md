@@ -93,7 +93,7 @@
    - аудирование (`MOD-28`) разрешённых/заблокированных запросов (`sql.execution.allowed`/`sql.execution.blocked`).
 4. `SEC-028` считается **не завершённым** до реализации production `Analytics Worker`.
 5. `OD-006` (выбор Python sandbox для `MOD-13`) остаётся **`OPEN`**.
-6. `OD-008` (политика импорта XLSX) остаётся **`OPEN`** до реализации XLSX-парсера; `OD-009` остаётся без изменений (**ACCEPTED**); `SEC-011` (production `SQLGlot` fail-closed) остаётся задачей следующих фаз.
+6. `OD-008` (политика импорта многолистовых XLSX) остаётся **`OPEN`** и должна быть закрыта Project Owner до начала реализации XLSX-парсера в Phase 2; `OD-009` остаётся без изменений (**ACCEPTED**); `SEC-011` (production `SQLGlot` fail-closed) остаётся задачей следующих фаз.
 
 ### Trusted Loader Memory Characteristics
 

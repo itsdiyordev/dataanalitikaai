@@ -6,6 +6,15 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.11.1.1]` — 2027-01-02 (TASK 1.11.1.1 — OD-008 Documentation Wording Correction)
+
+> *Документационное уточнение формулировки срока решения `OD-008` в `docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md` (без изменений кода, тестов, зависимостей, CI или архитектуры).*
+
+### Исправлено (Fixed)
+- **`docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md`:** уточнено, что `OD-008` (политика импорта многолистовых XLSX) остаётся **`OPEN`** и должна быть закрыта Project Owner **до начала реализации XLSX-парсера в Phase 2** (в соответствии с авторитетным реестром [15_OWNER_DECISIONS_AND_SIGNOFF.md](./15_OWNER_DECISIONS_AND_SIGNOFF.md)).
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.11.1]` — 2027-01-02 (TASK 1.11.1 — Documentation Reconciliation & Trusted Loader Limitations)
 
 > *Документационная ремедиация после независимого ревью TASK 1.11 (код, тесты, зависимости и конфигурации не изменялись).*
