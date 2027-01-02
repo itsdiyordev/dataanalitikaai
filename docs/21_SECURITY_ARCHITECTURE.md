@@ -58,7 +58,7 @@
 **100% технических контролей.** На этапе Task 1.1 существует только документация; код, конфигурации контейнеров, SQL-миграции и автотесты отсутствуют.
 
 ### 4. Необходимые тесты и проверки реализуемости (Security Feasibility Tests)
-- **DuckDB Security Feasibility Spike** (Phase 1 / старт Phase 2, `ADR-007`): проверка совместимости `enable_external_access=false` с доверенным чтением Parquet и блокировкой произвольных путей/сети.
+- **DuckDB Security Feasibility Spike** (**выполнен в `TASK 1.11`**, `ADR-007`, [43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md](./43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md)): на `DuckDB 2.0.1` + `PyArrow 27.0.0` подтверждён **Option B** (trusted PyArrow load → Arrow registration → `enable_external_access=false` + `lock_configuration=true`). Production `Analytics Worker` (`SEC-028`) и `OD-006` остаются незавершёнными / открытыми.
 - **Adversarial SQL & DuckDB Regression Suite** (`AC-SEC-011`, `012`, `026`, `028`).
 - **Cross-Workspace Isolation / IDOR Suite** (`AC-SEC-005`, `006`, `007`).
 - **Prompt Injection & Data Exfiltration Suite** (`AC-AIR-007`, `AC-SEC-015`, `016`, `021`).

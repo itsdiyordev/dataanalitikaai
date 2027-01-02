@@ -68,8 +68,35 @@ jobs:
               Path("workers/analytics_worker/pyproject.toml").read_text(encoding="utf-8")
           )
           deps = aw_toml.get("project", {}).get("dependencies", [])
-          assert deps == [], f"analytics_worker dependencies must stay empty, got: {deps!r}"
-          print("Analytics Worker isolation check: OK (dependencies = [])")
+          allowed = {"duckdb", "pyarrow"}
+          forbidden_fragments = (
+              "psycopg",
+              "sqlalchemy",
+              "alembic",
+              "redis",
+              "fastapi",
+              "starlette",
+              "jwt",
+              "argon2",
+              "openai",
+              "anthropic",
+              "google-genai",
+              "httpx",
+              "taskiq",
+              "autonomous-data-analyst-api",
+          )
+          parsed_names = set()
+          for dep in deps:
+              name = dep.split("==")[0].split(">=")[0].split("<=")[0].split("[")[0].strip().lower()
+              assert not any(f in name for f in forbidden_fragments), (
+                  f"Forbidden privileged dependency in analytics_worker: {dep!r}"
+              )
+              assert name in allowed, f"Unexpected analytics_worker dependency: {dep!r}"
+              parsed_names.add(name)
+          assert parsed_names == allowed, (
+              f"analytics_worker must declare exactly {sorted(allowed)}, got {sorted(parsed_names)}"
+          )
+          print(f"Analytics Worker isolation check: OK (allowlist={sorted(parsed_names)})")
           PY
 
       - name: Smoke test ephemeral Compose stack startup and healthchecks
@@ -605,7 +632,96 @@ jobs:
           if-no-files-found: ignore
 
   # ----------------------------------------------------------------------------
-  # 6. Single Required Status Check Gate (configure in GitHub Branch Protection)
+  # 6. DuckDB Security Feasibility Spike (isolated, NO PG/Redis/JWT/LLM secrets)
+  # ----------------------------------------------------------------------------
+  analytics-worker-spike:
+    name: DuckDB Security Feasibility Spike
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install uv 0.14.0
+        uses: astral-sh/setup-uv@803947b9bd8e9f986429fa0c5a41c367cd732b41 # v7.2.1
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: "workers/analytics_worker/uv.lock"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify lockfile and sync Analytics Worker spike environment
+        working-directory: workers/analytics_worker
+        run: |
+          set -euo pipefail
+          uv lock --check
+          uv sync --frozen --all-groups
+
+      - name: Verify no forbidden imports or apps/api references
+        working-directory: workers/analytics_worker
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+
+          forbidden_roots = {
+              "autonomous_data_analyst",
+              "fastapi",
+              "sqlalchemy",
+              "psycopg",
+              "redis",
+              "jwt",
+              "argon2",
+              "taskiq",
+              "openai",
+              "anthropic",
+          }
+          for path in sorted(Path("src").rglob("*.py")):
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split(".")[0]
+                          assert root not in forbidden_roots, f"{path}: forbidden import {alias.name}"
+                  elif isinstance(node, ast.ImportFrom) and node.module:
+                      root = node.module.split(".")[0]
+                      assert root not in forbidden_roots, f"{path}: forbidden import {node.module}"
+          print("Analytics Worker import boundary check: OK")
+          PY
+
+      - name: Run Ruff lint, format check, and strict mypy
+        working-directory: workers/analytics_worker
+        run: |
+          set -euo pipefail
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check .
+          uv run --frozen mypy src
+
+      - name: Run DuckDB security spike test suite
+        working-directory: workers/analytics_worker
+        run: |
+          set -euo pipefail
+          uv run --frozen pytest -v -rs -W default
+
+      - name: Append DuckDB spike summary
+        if: always()
+        env:
+          SPIKE_JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### DuckDB Security Feasibility Spike (\`workers/analytics_worker\`)"
+            echo "- Job status: **${SPIKE_JOB_STATUS}**"
+            echo "- Checks: lockfile, import boundary, \`ruff\`, \`mypy --strict\`, Experiments A-E"
+            echo ""
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  # ----------------------------------------------------------------------------
+  # 7. Single Required Status Check Gate (configure in GitHub Branch Protection)
   # ----------------------------------------------------------------------------
   ci-required:
     name: CI Required Checks
@@ -615,6 +731,7 @@ jobs:
       - taskiq-worker
       - outbox-dispatcher
       - frontend
+      - analytics-worker-spike
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -626,6 +743,7 @@ jobs:
           RESULT_WORKER: ${{ needs.taskiq-worker.result }}
           RESULT_DISPATCHER: ${{ needs.outbox-dispatcher.result }}
           RESULT_FRONTEND: ${{ needs.frontend.result }}
+          RESULT_SPIKE: ${{ needs.analytics-worker-spike.result }}
         run: |
           set -euo pipefail
           echo "compose-validate: ${RESULT_COMPOSE}"
@@ -633,11 +751,13 @@ jobs:
           echo "taskiq-worker: ${RESULT_WORKER}"
           echo "outbox-dispatcher: ${RESULT_DISPATCHER}"
           echo "frontend: ${RESULT_FRONTEND}"
+          echo "analytics-worker-spike: ${RESULT_SPIKE}"
           if [ "${RESULT_COMPOSE}" != "success" ] || \
              [ "${RESULT_API}" != "success" ] || \
              [ "${RESULT_WORKER}" != "success" ] || \
              [ "${RESULT_DISPATCHER}" != "success" ] || \
-             [ "${RESULT_FRONTEND}" != "success" ]; then
+             [ "${RESULT_FRONTEND}" != "success" ] || \
+             [ "${RESULT_SPIKE}" != "success" ]; then
             echo "ERROR: One or more mandatory CI jobs did not succeed." >&2
             exit 1
           fi

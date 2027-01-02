@@ -6,6 +6,20 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.11]` — 2027-01-02 (TASK 1.11 — DuckDB Security Feasibility Spike)
+
+> *Выполнен изолированный технический spike безопасности DuckDB (`ADR-007`) на `duckdb==2.0.1` + `pyarrow==27.0.0` (`Python 3.12.16`); экспериментально подтверждён Option B (trusted PyArrow load + Arrow registration + configuration lockdown).*
+
+### Добавлено (Added)
+- **Изолированный spike (`workers/analytics_worker/`):** `src/analytics_worker/spike/{models,trusted_loader,duckdb_lockdown}.py`, `tests/test_duckdb_security_spike.py` (Эксперименты A–E, сравнение Options A/B/C, loopback HTTP, traversal/symlink/cross-workspace/SHA-256).
+- **CI (`.github/workflows/ci.yml`):** добавлен обязательный 7-й job **`DuckDB Security Feasibility Spike`** (без PG/Redis/JWT/LLM); проверка границ `compose-validate` переведена на строгий allowlist `{"duckdb", "pyarrow"}` с запретом привилегированных зависимостей.
+- **Документация:** создан [43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md](./43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md), обновлены `workers/analytics_worker/README.md`, `README.md`, `docs/05`, `docs/08`, `docs/20`, `docs/21`.
+
+### Ограничения
+- `SEC-028` **не** завершён; production `Analytics Worker`, `SQLGlot` (`SEC-011`) и Upload API не реализованы; `OD-006` остаётся `OPEN`.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.10.1]` — 2027-01-02 (TASK 1.10.1 — Audit Runtime Role Inheritance & Metadata JSON Hardening)
 
 > *Устранены два замечания независимого ревью TASK 1.10: явное наследование привилегий `ada_audit_writer` (`WITH INHERIT TRUE, SET FALSE`) и запрет неконечных чисел `NaN`/`Infinity`/`-Infinity` в метаданных и канонической JSON-сериализации.*

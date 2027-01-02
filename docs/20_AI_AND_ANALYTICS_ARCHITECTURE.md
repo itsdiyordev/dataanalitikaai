@@ -77,6 +77,8 @@
 4. Неавторизованный внешний доступ (HTTP/HTTPS) заблокирован.
 5. **Критическая проверка:** не конфликтует ли `enable_external_access=false` с доверенным чтением Parquet. Если конфликтует — фиксируется и тестируется безопасная альтернатива (например: чтение Parquet через trusted `Polars`/PyArrow reader в read-only режиме → передача Arrow-таблицы в DuckDB → затем `enable_external_access=false` + `lock_configuration=true` **до** выполнения недоверенного SQL!).
 
+> **Результат spike (`TASK 1.11`, `docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md`):** экспериментально подтверждено на `DuckDB 2.0.1` + `PyArrow 27.0.0`, что прямой `read_parquet()` при `enable_external_access=false` блокируется (Option A), а **Option B** (trusted PyArrow load + `conn.register()` + `enable_external_access=false` + `lock_configuration=true`) работает и блокирует произвольные ФС/HTTP/расширения. Production `Analytics Worker` (`SEC-028`) остаётся задачей следующих фаз.
+
 ---
 
 ## 5. Задел под AI-инженерную эволюцию (Phase 3–4+, не в M1)
