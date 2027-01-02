@@ -6,6 +6,21 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4.0 final remediation]` — 2027-01-02 (TASK 2.4.0 — Close Independent Review Blockers)
+
+> ***DESIGN-ONLY** финальная ремедиация на baseline `b6e1c47` (`TASK 2.4.0`). Закрыты все 5 блокеров независимого ревью. Код приложения, миграции БД, зависимости, lockfile, Docker и CI НЕ изменялись. Все решения `ING-DEC-01`–`ING-DEC-06` остаются `PROPOSED`; `OD-006`, `OD-008` и `OD-014` остаются `OPEN`; `FR-014`/`AC-FR-014` не изменялись.*
+
+### Исправлено в проектной спецификации (Documentation Only)
+- **Blocker 1 — Idempotent `POST /complete`:** добавлены минимальные durable-поля `ingestion_completed_attempt_id` и `ingestion_completed_lease_token` (без хранения сырых capability-токенов), порядок проверки `replay check → terminal failure check → active-lease check`, стабильные коды `ATTEMPT_MISMATCH`, `LEASE_LOST`, `VERSION_ALREADY_FAILED`, `COMPLETION_PAYLOAD_MISMATCH` (`docs/48`, `docs/49`, `docs/50`).
+- **Blocker 2 — Унифицированная HMAC-конфигурация:** устранены разнородные имена (`INGESTION_SERVICE_KEY*`, `INGESTION_HMAC_KEYS_JSON` заменены); введены 3 разделённых домена: User JWT (`JWT_SIGNING_KEY`), Service HMAC (`INGESTION_HMAC_ACTIVE_KEY_ID`, `INGESTION_HMAC_KEYRING_JSON` / `INGESTION_HMAC_ACTIVE_KEY`) и API-only Capability Signing (`INGESTION_CAPABILITY_ACTIVE_KEY_ID`, `INGESTION_CAPABILITY_KEYRING_JSON`), с процедурой ротации и rollback (`docs/47`–`50`).
+- **Blocker 3 — Fail-closed replay protection:** Redis `SET ada:internal_nonce:{kid}:{nonce} "1" NX EX 90` строго fail-closed (`403 INTERNAL_AUTH_REPLAY`, `503 REPLAY_PROTECTION_UNAVAILABLE` без fallback на PG и без `XACK`); fresh UUID v4 nonce + timestamp (`±30s`) на каждый `claim` (`docs/48`–`50`).
+- **Blocker 4 — Канонический контракт планирования:** один публичный параметр `available_at: datetime | None = None` в `OutboxEventEnvelope` (пишется в `outbox_events.next_attempt_at`), отдельно от бизнес-колонки `dataset_versions.ingestion_next_attempt_at` (`docs/47`–`50`).
+- **Blocker 5 — Атомарный `Reaper`, `BACKOFF_ACTIVE` и генерации:** канонический порядок блокировок `datasets → dataset_versions (FOR UPDATE / SKIP LOCKED) → dataset_ingestion_artifacts → outbox_events`, жёсткие лимиты `ingestion_attempt_count`/`ingestion_generation_count`, `200 skipped_stale_generation`, гарантия pending-события на `409 BACKOFF_ACTIVE` (`docs/47`–`50`).
+- **Матрицы будущих тестов:** добавлены стабильные ID `CI-IDEM-01..07`, `SEC-HMAC-01..10`, `SEC-REP-01..07`, `SCH-01..05`, `CONC-01..10` и `FI-01..12` в `docs/50`.
+- **Трассируемость требований:** в `docs/47` §5 явно зафиксированы текущие формулировки и предлагаемые (не применённые) правки для `FR-014`/`AC-FR-014`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.4.0 remediation]` — 2027-01-02 (TASK 2.4.0 — Architecture Remediation & Unified Implementation Blueprint)
 
 > ***DESIGN-ONLY** ремедиация на baseline `bf1c983` (`TASK 2.4.0`). Код приложения, миграции БД, зависимости, lockfile, Docker и CI НЕ изменялись. Все решения `ING-DEC-01`–`ING-DEC-06` остаются `RECOMMENDED / PROPOSED` до явного утверждения Project Owner; `OD-006`, `OD-008` и `OD-014` остаются `OPEN`.*
