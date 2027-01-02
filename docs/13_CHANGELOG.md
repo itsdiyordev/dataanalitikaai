@@ -6,6 +6,18 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4 final remediation]` — 2027-01-02 (TASK 2.4 — Final Audit Remediation: B4 Concurrency & Strict Temp Quota)
+
+> *Финальная ремедиация на baseline `e009754` по итогам независимого аудита `TASK 2.4`. Закрыты замечания по реальной конкурентности `B4` и строгому принудительному ограничению совокупной временной квоты воркера при фактической записи (вкл. динамический рост Parquet больше CSV и очистку при `CancelledError`). `ING-DEC-01`–`ING-DEC-06` остаются `APPROVED`; `OD-006`/`OD-008`/`OD-014` остаются `OPEN`; схема миграций `0011` и `uv.lock` не менялись. TASK 2.5 не начата.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **B4 concurrency (`ingestion_reaper.py`):** в `_cleanup_one_artifact()` финальный `UPDATE ... SET status='deleted' WHERE id=:id AND status='pending_delete'` дополнен `.returning(DatasetIngestionArtifact.id)`, обеспечивая строгий единственный логический переход в `deleted` при пересечении нескольких экземпляров `IngestionReaper`.
+- **Strict aggregate temp quota (`temp_store.py`, `client.py`, `runner.py`):** реализованы разделённый учёт `reserved_bytes`/`written_bytes`/`available_quota`, атомарный динамический рост `TempReservation.grow()`/`record_write()`, привязка владельца (`owner` → `PermissionError`), проверка `shutil.disk_usage` против неиспользованного резерва + прироста, `ManagedTempFile` и `QuotaEnforcedBinaryWriter` для всех записей (`.raw` и `.parquet` до записи в ОС), исправлен `close()`/`flush()` порядок в `RawIOBase` и добавлено ограниченное (`2.0s`) `asyncio.shield`-ожидание завершения фонового потока в `runner.py` перед `unlink()` при `CancelledError`/`TimeoutError`.
+- **Регрессионные тесты:** добавлены реальные конкурентные сценарии `B4-A`, `B4-B`, `B4-C` (независимые сессии PG, `asyncio.Event`, `threading.Barrier`, 25 последовательных прогонов) в `apps/api/tests/integration/test_ingestion_integration.py` и `C6–C12` (вкл. реальный Parquet > CSV и отмену задачи) в `workers/taskiq_worker/tests/unit/test_ingestion_worker.py`.
+- **Документация:** актуализированы `docs/47`, `docs/49`, `docs/50`, `docs/51` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.4 audit remediation]` — 2027-01-02 (TASK 2.4 — Independent Audit Remediation: Transaction Safety, Artifact Recovery & Worker Quota)
 
 > *Ремедиация на baseline `f12daad` по итогам независимого аудита `TASK 2.4`. Закрыты `BLOCKER-01`, `BLOCKER-02` и замечание по совокупной временной квоте воркера. Решения `ING-DEC-01`–`ING-DEC-06` не изменялись (`APPROVED`); `OD-006`, `OD-008` и `OD-014` остаются `OPEN`. TASK 2.5 не начата.*

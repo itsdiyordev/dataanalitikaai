@@ -36,7 +36,11 @@ from tabular_processing import (
 
 from taskiq_worker.ingestion.client import ApiResponseError, InternalIngestionClient
 from taskiq_worker.ingestion.contracts import IngestionTransportEnvelopeV1
-from taskiq_worker.ingestion.temp_store import TempQuotaExceededError, WorkerTempStore
+from taskiq_worker.ingestion.temp_store import (
+    ManagedTempFile,
+    TempQuotaExceededError,
+    WorkerTempStore,
+)
 
 logger = logging.getLogger("taskiq_worker.ingestion.runner")
 
@@ -124,12 +128,19 @@ def _build_csv_options(raw: dict[str, Any]) -> CsvProcessingOptions:
 
 def _run_csv_sync(
     raw_path: Path,
-    parquet_path: Path,
+    parquet_file: ManagedTempFile,
     limits: ProcessingLimits,
     options: CsvProcessingOptions,
 ) -> ProcessingResult:
-    with raw_path.open("rb") as src, parquet_path.open("wb") as dst:
-        return process_csv_to_parquet(src, dst, limits=limits, options=options)
+    with raw_path.open("rb") as src, parquet_file.open_writer() as dst:
+        try:
+            return process_csv_to_parquet(src, dst, limits=limits, options=options)
+        except Exception as exc:
+            if dst.quota_error is not None:
+                raise dst.quota_error from None
+            if isinstance(exc.__cause__, TempQuotaExceededError):
+                raise exc.__cause__ from None
+            raise
 
 
 def _run_parquet_sync(raw_path: Path, limits: ProcessingLimits) -> ProcessingResult:
@@ -266,24 +277,27 @@ class DatasetIngestionRunner:
 
         try:
             raw_size = max(int(claim["raw_file_size_bytes"]), 1)
-            if file_format == "csv":
-                estimated_pq = min(raw_size, max(limits.max_parquet_output_bytes, 1))
-                required_temp = raw_size + estimated_pq
-            else:
-                required_temp = raw_size
+            owner_id = f"attempt-{attempt_id_str}"
 
+            # Reserve raw input bytes atomically before creating temp files.
+            # Actual bytes written to both .raw and .parquet are strictly enforced
+            # and dynamically grown via QuotaEnforcedBinaryWriter against
+            # INGESTION_MAX_TEMP_BYTES and OS free disk space.
             with (
-                self._temp_store.reserve(required_temp),
-                self._temp_store.allocate_file(suffix=".raw") as raw_path,
+                self._temp_store.reserve(raw_size, owner=owner_id) as reservation,
+                self._temp_store.allocate_managed_file(
+                    reservation, suffix=".raw", owner=owner_id
+                ) as raw_file,
             ):
-                # Step 2: Stream raw input to seekable temp file
-                await self._client.download_raw_to_file(
-                    attempt_id=attempt_id,
-                    capability_token=token_holder["token"],
-                    dest_path=raw_path,
-                    expected_sha256=raw_sha256,
-                    max_bytes=limits.max_input_bytes,
-                )
+                # Step 2: Stream raw input through quota-enforced writer
+                with raw_file.open_writer() as raw_writer:
+                    await self._client.download_raw_to_file(
+                        attempt_id=attempt_id,
+                        capability_token=token_holder["token"],
+                        sink=raw_writer,
+                        expected_sha256=raw_sha256,
+                        max_bytes=limits.max_input_bytes,
+                    )
                 if lease_lost.is_set():
                     return IngestionRunOutcome(
                         "lease_lost", event_id_str, ver_id_str, attempt_id_str, "LEASE_LOST", True
@@ -292,7 +306,9 @@ class DatasetIngestionRunner:
                 current_error_stage = "validate"
                 # Step 3: Process CSV->Parquet OR validate Parquet zero-copy
                 if file_format == "csv":
-                    with self._temp_store.allocate_file(suffix=".parquet") as pq_path:
+                    with self._temp_store.allocate_managed_file(
+                        reservation, suffix=".parquet", owner=owner_id
+                    ) as pq_file:
                         stage_holder["stage"] = "converting"
                         await self._client.update_status(
                             attempt_id=attempt_id,
@@ -301,12 +317,24 @@ class DatasetIngestionRunner:
                             correlation_id=corr,
                         )
                         current_error_stage = "convert"
-                        result = await asyncio.wait_for(
+                        csv_task = asyncio.create_task(
                             asyncio.to_thread(
-                                _run_csv_sync, raw_path, pq_path, limits, csv_options
-                            ),
-                            timeout=self._processing_timeout_s,
+                                _run_csv_sync, raw_file.path, pq_file, limits, csv_options
+                            )
                         )
+                        try:
+                            result = await asyncio.wait_for(
+                                asyncio.shield(csv_task),
+                                timeout=self._processing_timeout_s,
+                            )
+                        except BaseException:
+                            # Wait briefly for worker thread to close file handles before
+                            # temp files are unlinked in finally (prevents Windows WinError 32
+                            # and POSIX unlinked-open-inode leaks during cancellation).
+                            if not csv_task.done():
+                                with suppress(BaseException):
+                                    await asyncio.wait_for(asyncio.shield(csv_task), timeout=2.0)
+                            raise
                         if lease_lost.is_set():
                             return IngestionRunOutcome(
                                 "lease_lost",
@@ -318,7 +346,7 @@ class DatasetIngestionRunner:
                             )
 
                         current_error_stage = "upload_parquet"
-                        pq_sha, pq_size = await asyncio.to_thread(_hash_file_sha256, pq_path)
+                        pq_sha, pq_size = await asyncio.to_thread(_hash_file_sha256, pq_file.path)
                         if pq_size > limits.max_parquet_output_bytes:
                             raise ApiResponseError(
                                 status_code=413,
@@ -328,7 +356,7 @@ class DatasetIngestionRunner:
                         pq_resp = await self._client.upload_parquet_file(
                             attempt_id=attempt_id,
                             capability_token=token_holder["token"],
-                            source_path=pq_path,
+                            source_path=pq_file.path,
                             sha256=pq_sha,
                             size_bytes=pq_size,
                             correlation_id=corr,
@@ -336,10 +364,19 @@ class DatasetIngestionRunner:
                         artifact_id: str | None = str(pq_resp["artifact_id"])
                         converted_flag = True
                 else:
-                    result = await asyncio.wait_for(
-                        asyncio.to_thread(_run_parquet_sync, raw_path, limits),
-                        timeout=self._processing_timeout_s,
+                    pq_task = asyncio.create_task(
+                        asyncio.to_thread(_run_parquet_sync, raw_file.path, limits)
                     )
+                    try:
+                        result = await asyncio.wait_for(
+                            asyncio.shield(pq_task),
+                            timeout=self._processing_timeout_s,
+                        )
+                    except BaseException:
+                        if not pq_task.done():
+                            with suppress(BaseException):
+                                await asyncio.wait_for(asyncio.shield(pq_task), timeout=2.0)
+                        raise
                     if lease_lost.is_set():
                         return IngestionRunOutcome(
                             "lease_lost",

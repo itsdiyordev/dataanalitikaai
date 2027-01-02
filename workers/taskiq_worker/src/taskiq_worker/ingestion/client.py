@@ -18,12 +18,16 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import httpx
 
 CLAIM_REQUEST_PATH = "/internal/v1/ingestion/attempts/claim"
+
+
+class _WritableSink(Protocol):
+    def write(self, data: bytes, /) -> int: ...
 
 
 def _sign_claim(secret: str, timestamp: str, nonce: str, body_bytes: bytes) -> str:
@@ -148,11 +152,14 @@ class InternalIngestionClient:
         *,
         attempt_id: UUID,
         capability_token: str,
-        dest_path: Path,
+        dest_path: Path | None = None,
+        sink: _WritableSink | None = None,
         expected_sha256: str,
         max_bytes: int,
     ) -> tuple[int, str]:
-        """Stream raw object to seekable temp file and verify SHA-256 + max size."""
+        """Stream raw object to a quota-enforced sink (or seekable temp file)."""
+        if sink is None and dest_path is None:
+            raise ValueError("Either sink or dest_path must be provided.")
         hasher = hashlib.sha256()
         total = 0
         async with (
@@ -167,7 +174,7 @@ class InternalIngestionClient:
                 await resp.aread()
                 code, retryable = _parse_error_code(resp)
                 raise ApiResponseError(status_code=resp.status_code, code=code, retryable=retryable)
-            with dest_path.open("wb") as fh:
+            if sink is not None:
                 async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
                     total += len(chunk)
                     if total > max_bytes:
@@ -177,7 +184,20 @@ class InternalIngestionClient:
                             retryable=False,
                         )
                     hasher.update(chunk)
-                    fh.write(chunk)
+                    sink.write(chunk)
+            else:
+                assert dest_path is not None
+                with dest_path.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ApiResponseError(
+                                status_code=413,
+                                code="DATASET_FILE_TOO_LARGE",
+                                retryable=False,
+                            )
+                        hasher.update(chunk)
+                        fh.write(chunk)
         digest = hasher.hexdigest()
         if digest != expected_sha256:
             raise ApiResponseError(

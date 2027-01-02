@@ -75,8 +75,10 @@ LIMIT 50;
 > Примечание: строки со `status='staging'` и `dataset_version_id IS NULL` (после удаления версии и FK `ON DELETE SET NULL`), терминальной версией или потерянной/истёкшей арендой автоматически обнаруживаются `IngestionReaper._park_one_orphan_staging_artifact()`, переводятся в `pending_delete`, проходят reference check и безопасно удаляются вне транзакции БД. Активные артефакты живого воркера не затрагиваются. Уже отсутствующие в хранилище объекты переводятся в `status='deleted'` с `last_error_code='ALREADY_MISSING'`.
 
 ### 3.4. Временная квота `taskiq_worker`
-- `WorkerTempStore.reserve()` атомарно резервирует совокупный объём (для CSV учитываются `.raw` и ожидаемый `.parquet`) против `INGESTION_MAX_TEMP_BYTES` и фактического свободного места (`shutil.disk_usage`).
-- При исчерпании квоты или диска воркер возвращает `STORAGE_WRITE_FAILED` (`retryable=true`), освобождая резерв в `finally`. При росте таких событий проверить `INGESTION_MAX_TEMP_BYTES`, размер `/tmp` volume и конкурентность воркера.
+- `WorkerTempStore` разделяет `reserved_bytes`, `written_bytes` и `available_quota` под единой блокировкой `threading.Lock` (без неограниченного реестра в памяти).
+- Все записи во временные файлы (`.raw` через `InternalIngestionClient.download_raw_to_file(..., sink=...)` и `.parquet` через `pyarrow.parquet.ParquetWriter`) проходят через `QuotaEnforcedBinaryWriter`, который атомарно наращивает резерв (`grow`) **до** записи байтов на диск и проверяет `INGESTION_MAX_TEMP_BYTES` и фактическое свободное место (`shutil.disk_usage` против неиспользованного резерва + прироста).
+- Ограничение: резервирование привязано к владельцу (`owner`); при `CancelledError`/`TimeoutError` раннер выполняет ограниченное (`2.0s`) ожидание завершения фонового потока (`asyncio.shield`), чтобы закрыть файловые дескрипторы перед `unlink()`. Резерв и незавершённые файлы освобождаются в `finally`.
+- При росте `STORAGE_WRITE_FAILED` проверить `INGESTION_MAX_TEMP_BYTES`, размер `/tmp` volume и конкурентность воркера.
 
 ---
 

@@ -146,7 +146,8 @@
   2. терминальной версией (`processed`/`profiling`/`ready`/`failed`) или удалённым датасетом (`ORPHAN_VERSION_TERMINAL`);
   3. отсутствующей, истёкшей или чужой арендой (`dv.ingestion_lease_owner <> a.attempt_lease_token`, `ORPHAN_LEASE_LOST`).
   **Активный `staging`-артефакт живого воркера никогда не затрагивается.**
-- Если объект в `StorageBackend` уже отсутствует (`delete_object()` → `False`), `Reaper` идемпотентно переводит строку в терминальный `status='deleted'` с `last_error_code='ALREADY_MISSING'`. Финальный `UPDATE` ограничен условием `status = 'pending_delete'`.
+- Если объект в `StorageBackend` уже отсутствует (`delete_object()` → `False`), `Reaper` идемпотентно переводит строку в терминальный `status='deleted'` с `last_error_code='ALREADY_MISSING'`. Финальный `UPDATE` ограничен условием `status = 'pending_delete'` и использует `RETURNING id`, гарантируя единственный логический переход в `deleted` даже при одновременной работе нескольких экземпляров `IngestionReaper`.
+- **Ограничение:** вне БД возможен двойной идемпотентный вызов `delete_object()` при одновременном пересечении двух Reaper'ов в окне между `TX 1` и `TX 2` (безопасен благодаря `FileNotFoundError`/`False`, но не является strictly-once I/O).
 - Новая попытка создаёт новый `K2`, не перезаписывая `K1`.
 - `POST /complete` ставит выбранный `artifact_id` в `committed`, остальные `staging` версии → `pending_delete`.
 - Устаревший воркер не имеет `DELETE` API и FS-доступа — физически не может удалить `K2`.

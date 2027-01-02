@@ -1418,6 +1418,376 @@ def test_blocker02_artifact_cleanup_and_orphan_reaper(tmp_path: Path) -> None:
     _run(scenario())
 
 
+def test_b4_genuine_concurrency_and_lease_safety(tmp_path: Path) -> None:
+    """Real concurrent tests B4-A, B4-B, B4-C using independent PG sessions and barriers."""
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        settings = _make_settings(tmp_path / "storage_b4")
+        storage = create_storage_backend(settings)
+        auth = _make_auth()
+        mgr = DatabaseManager.from_settings(settings)
+        svc = DatasetIngestionService(
+            settings=settings,
+            session_factory=mgr.session_factory,
+            storage=storage,
+            auth_service=auth,
+        )
+        reaper_a = IngestionReaper(
+            settings=settings, session_factory=mgr.session_factory, storage=storage
+        )
+        reaper_b = IngestionReaper(
+            settings=settings, session_factory=mgr.session_factory, storage=storage
+        )
+        created_user_ids: list[UUID] = []
+        created_ver_ids: list[UUID] = []
+        created_art_ids: list[UUID] = []
+
+        try:
+            # ------------------------------------------------------------------
+            # B4-A: Active worker vs Reaper with explicit asyncio.Event overlap
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx_a, ds_a, ver_a = await _seed_version(
+                    s, storage, file_format=DatasetFileFormat.CSV
+                )
+                created_user_ids.append(ctx_a.user_id)
+                created_ver_ids.append(ver_a.id)
+
+            claimed_a = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx_a.workspace_id,
+                    dataset_id=ds_a.id,
+                    dataset_version_id=ver_a.id,
+                    worker_id="worker-b4a",
+                    expected_raw_sha256=ver_a.sha256 or "",
+                    expected_raw_file_size_bytes=ver_a.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert claimed_a.decision == "claimed"
+            claims_a = auth.verify_capability_token(
+                authorization_header=f"Bearer {claimed_a.capability_token}",
+                expected_attempt_id=claimed_a.attempt_id,
+                required_scope="parquet:write",
+            )
+            pq_bytes = b"PAR1b4a-parquet-bytesPAR1"
+            pq_sha = hashlib.sha256(pq_bytes).hexdigest()
+
+            async def _pq_chunks() -> AsyncIterator[bytes]:
+                yield pq_bytes
+
+            staged_a = await svc.stage_parquet_artifact(
+                claims_a,
+                expected_sha256=pq_sha,
+                declared_size=len(pq_bytes),
+                chunks=_pq_chunks(),
+            )
+            created_art_ids.append(staged_a.artifact_id)
+            async with mgr.session_factory() as s:
+                art_a_init = (
+                    await s.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == staged_a.artifact_id
+                        )
+                    )
+                ).scalar_one()
+                art_a_key = StorageObjectKey.parse(art_a_init.storage_key)
+
+            worker_locked = asyncio.Event()
+            release_worker = asyncio.Event()
+
+            async def _active_worker_hold_lock() -> None:
+                # Independent DB session holding FOR UPDATE on the active DatasetVersion
+                # (same lock pattern as heartbeat / status / complete).
+                async with mgr.session_factory() as ws, ws.begin():
+                    dv_row = (
+                        await ws.execute(
+                            select(DatasetVersion)
+                            .where(DatasetVersion.id == ver_a.id)
+                            .with_for_update()
+                        )
+                    ).scalar_one()
+                    assert dv_row.ingestion_lease_owner == claimed_a.lease_token
+                    worker_locked.set()
+                    await release_worker.wait()
+
+            async def _reaper_overlap() -> Any:
+                await worker_locked.wait()
+                # Must skip cleanly (FOR UPDATE SKIP LOCKED) without blocking or deleting.
+                return await reaper_a.run_once()
+
+            worker_task = asyncio.create_task(_active_worker_hold_lock())
+            reaper_task = asyncio.create_task(_reaper_overlap())
+            reaper_res_locked = await asyncio.wait_for(reaper_task, timeout=5.0)
+            release_worker.set()
+            await asyncio.wait_for(worker_task, timeout=5.0)
+
+            assert reaper_res_locked.parked_orphan_artifacts == 0
+            assert reaper_res_locked.deleted_artifacts == 0
+            assert storage.exists(art_a_key)
+
+            # Even without holding the row lock, valid active lease still protects artifact.
+            reaper_res_unlocked = await reaper_a.run_once()
+            assert reaper_res_unlocked.parked_orphan_artifacts == 0
+            assert reaper_res_unlocked.deleted_artifacts == 0
+            assert storage.exists(art_a_key)
+
+            # Worker legitimately completes its ingestion attempt.
+            await svc.update_status(claims_a, target_status=DatasetVersionStatus.CONVERTING.value)
+            complete_res = await svc.complete_attempt(
+                claims_a,
+                CompleteAttemptRequest.model_validate(
+                    {
+                        "row_count": 2,
+                        "column_count": 2,
+                        "schema_json": {"schema_version": 1, "columns": []},
+                        "parser_name": "pyarrow",
+                        "parser_version": "27.0.0",
+                        "schema_contract_version": 1,
+                        "converted_to_parquet": True,
+                        "artifact_id": str(staged_a.artifact_id),
+                        "parquet_sha256": pq_sha,
+                        "parquet_file_size_bytes": len(pq_bytes),
+                        "stats": {
+                            "input_bytes": ver_a.file_size_bytes or 1,
+                            "batches_processed": 1,
+                            "row_groups_processed": 1,
+                        },
+                    }
+                ),
+            )
+            assert complete_res.status == DatasetVersionStatus.PROCESSED.value
+            async with mgr.session_factory() as fresh:
+                v_a_db = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver_a.id))
+                ).scalar_one()
+                art_a_db = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == staged_a.artifact_id
+                        )
+                    )
+                ).scalar_one()
+                assert v_a_db.status == DatasetVersionStatus.PROCESSED.value
+                assert art_a_db.status == "committed"
+                assert storage.exists(art_a_key)
+
+            # ------------------------------------------------------------------
+            # B4-B: Two independent Reapers overlapping on one pending_delete
+            # ------------------------------------------------------------------
+            dup_key = StorageObjectKey.generate()
+            storage.put_object(
+                [b"PAR1b4b-concurrent-reapersPAR1"],
+                key=dup_key,
+                content_type="application/vnd.apache.parquet",
+            )
+            dup_art_id = uuid4()
+            created_art_ids.append(dup_art_id)
+            async with mgr.session_factory() as s, s.begin():
+                s.add(
+                    DatasetIngestionArtifact(
+                        id=dup_art_id,
+                        dataset_version_id=None,
+                        workspace_id=ctx_a.workspace_id,
+                        storage_key=dup_key.value,
+                        artifact_kind="parquet_normalized",
+                        attempt_lease_token=uuid4(),
+                        status="pending_delete",
+                        last_error_code="LEASE_LOST",
+                        created_at=datetime.now(UTC),
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+
+            import threading
+
+            sync_barrier = threading.Barrier(2, timeout=5.0)
+            delete_calls = 0
+            delete_lock = threading.Lock()
+
+            import contextlib
+
+            def _wait_barrier_safely() -> None:
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    sync_barrier.wait()
+
+            class _BarrierDeleteStorageProxy:
+                def __init__(self, inner: LocalFilesystemStorageBackend) -> None:
+                    self._inner = inner
+
+                def delete_object(self, key: StorageObjectKey) -> bool:
+                    nonlocal delete_calls
+                    # Force both Reapers to overlap inside Storage deletion outside DB TX!
+                    _wait_barrier_safely()
+                    with delete_lock:
+                        delete_calls += 1
+                    return self._inner.delete_object(key)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            proxy_storage = _BarrierDeleteStorageProxy(storage)
+            r1 = IngestionReaper(
+                settings=settings,
+                session_factory=mgr.session_factory,
+                storage=proxy_storage,  # type: ignore[arg-type]
+            )
+            r2 = IngestionReaper(
+                settings=settings,
+                session_factory=mgr.session_factory,
+                storage=proxy_storage,  # type: ignore[arg-type]
+            )
+            res_1, res_2 = await asyncio.gather(r1.run_once(), r2.run_once())
+            # Exactly one Reaper performs the authoritative DB transition to 'deleted'.
+            assert (res_1.deleted_artifacts + res_2.deleted_artifacts) == 1
+            assert delete_calls >= 1
+            assert not storage.exists(dup_key)
+
+            # Repeated execution is strictly idempotent.
+            res_repeat = await reaper_a.run_once()
+            assert res_repeat.deleted_artifacts == 0
+            async with mgr.session_factory() as fresh:
+                dup_db = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == dup_art_id
+                        )
+                    )
+                ).scalar_one()
+                assert dup_db.status == "deleted"
+
+            # ------------------------------------------------------------------
+            # B4-C: Lease transition race (active -> expired -> recoverable)
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx_c, ds_c, ver_c = await _seed_version(
+                    s, storage, file_format=DatasetFileFormat.CSV
+                )
+                created_user_ids.append(ctx_c.user_id)
+                created_ver_ids.append(ver_c.id)
+            claimed_c = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx_c.workspace_id,
+                    dataset_id=ds_c.id,
+                    dataset_version_id=ver_c.id,
+                    worker_id="worker-b4c",
+                    expected_raw_sha256=ver_c.sha256 or "",
+                    expected_raw_file_size_bytes=ver_c.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert claimed_c.decision == "claimed"
+            claims_c = auth.verify_capability_token(
+                authorization_header=f"Bearer {claimed_c.capability_token}",
+                expected_attempt_id=claimed_c.attempt_id,
+                required_scope="parquet:write",
+            )
+            pq_c = b"PAR1b4c-transitionPAR1"
+            staged_c = await svc.stage_parquet_artifact(
+                claims_c,
+                expected_sha256=hashlib.sha256(pq_c).hexdigest(),
+                declared_size=len(pq_c),
+                chunks=_pq_chunks_for(pq_c),
+            )
+            created_art_ids.append(staged_c.artifact_id)
+            async with mgr.session_factory() as s:
+                art_c_key = StorageObjectKey.parse(
+                    (
+                        await s.execute(
+                            select(DatasetIngestionArtifact.storage_key).where(
+                                DatasetIngestionArtifact.id == staged_c.artifact_id
+                            )
+                        )
+                    ).scalar_one()
+                )
+
+            # While lease is active: concurrent Reaper sweeps leave staging artifact intact.
+            pre_1, pre_2 = await asyncio.gather(reaper_a.run_once(), reaper_b.run_once())
+            assert (pre_1.parked_orphan_artifacts + pre_2.parked_orphan_artifacts) == 0
+            assert storage.exists(art_c_key)
+
+            # Expire lease genuinely (simulating dead worker / lost ownership).
+            async with mgr.session_factory() as s, s.begin():
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET ingestion_lease_expires_at = clock_timestamp() - interval '5s' "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": ver_c.id},
+                )
+            # Mark original outbox published so Reaper recovers version cleanly too.
+            async with mgr.session_factory() as s, s.begin():
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver_c.id},
+                )
+
+            # Concurrent Reapers recover once and clean the orphaned staging artifact safely.
+            post_1, post_2 = await asyncio.gather(reaper_a.run_once(), reaper_b.run_once())
+            assert (post_1.requeued_versions + post_2.requeued_versions) == 1
+            assert (post_1.deleted_artifacts + post_2.deleted_artifacts) == 1
+            assert not storage.exists(art_c_key)
+            async with mgr.session_factory() as fresh:
+                art_c_after = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == staged_c.artifact_id
+                        )
+                    )
+                ).scalar_one()
+                assert art_c_after.status == "deleted"
+        finally:
+            async with mgr.session_factory() as s, s.begin():
+                if created_art_ids:
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_ingestion_artifacts "
+                            "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_art_ids},
+                    )
+                if created_ver_ids:
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_ingestion_artifacts "
+                            "WHERE dataset_version_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.outbox_events "
+                            "WHERE aggregate_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_versions "
+                            "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                if created_user_ids:
+                    await s.execute(
+                        text("DELETE FROM public.users WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                        {"ids": created_user_ids},
+                    )
+            await mgr.dispose()
+
+    async def _pq_chunks_for(data: bytes) -> AsyncIterator[bytes]:
+        yield data
+
+    _run(scenario())
+
+
 # Keep unused imports silenced cleanly for mypy
 _ = (
     AuditEvent,

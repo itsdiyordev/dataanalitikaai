@@ -115,6 +115,8 @@ class IngestionReaper:
                 deferred += 1
             elif art_outcome == "skipped_referenced":
                 skipped_ref += 1
+            elif art_outcome == "already_deleted":
+                continue
 
         return ReaperSweepResult(
             requeued_versions=requeued,
@@ -565,18 +567,21 @@ class IngestionReaper:
         try:
             async with self._session_factory() as session, session.begin():
                 now = await _db_clock_now(session)
-                await session.execute(
-                    update(DatasetIngestionArtifact)
-                    .where(
-                        DatasetIngestionArtifact.id == artifact_id,
-                        DatasetIngestionArtifact.status == "pending_delete",
+                updated_id = (
+                    await session.execute(
+                        update(DatasetIngestionArtifact)
+                        .where(
+                            DatasetIngestionArtifact.id == artifact_id,
+                            DatasetIngestionArtifact.status == "pending_delete",
+                        )
+                        .values(
+                            status="deleted",
+                            last_error_code=None if object_existed else "ALREADY_MISSING",
+                            updated_at=now,
+                        )
+                        .returning(DatasetIngestionArtifact.id)
                     )
-                    .values(
-                        status="deleted",
-                        last_error_code=None if object_existed else "ALREADY_MISSING",
-                        updated_at=now,
-                    )
-                )
+                ).scalar_one_or_none()
         except SQLAlchemyError:
             return "deferred"
-        return "deleted"
+        return "deleted" if updated_id is not None else "already_deleted"
