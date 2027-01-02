@@ -18,11 +18,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from uuid import UUID
+from typing import Any, TypeVar
+from uuid import UUID, uuid4
 
 import httpx
 from tabular_processing import (
@@ -46,6 +47,23 @@ logger = logging.getLogger("taskiq_worker.ingestion.runner")
 
 _COMPLETE_RETRY_ATTEMPTS = 3
 _COMPLETE_RETRY_DELAY_SECONDS = 0.5
+_BG_IO_ESCALATION_SECONDS = 2.0
+
+_T = TypeVar("_T")
+
+
+@dataclass(slots=True)
+class BackgroundFileOperation:
+    """Explicit lifecycle handle tracking a thread-backed managed-file operation."""
+
+    operation_id: str
+    label: str
+    task: asyncio.Task[Any]
+    cancel_requested: bool = False
+    timed_out: bool = False
+    cleanup_pending: bool = False
+    completed: bool = False
+    failed_with: BaseException | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,12 +177,101 @@ class DatasetIngestionRunner:
         worker_id: str,
         processing_timeout_seconds: float = 180.0,
         heartbeat_interval_seconds: float = 15.0,
+        bg_io_escalation_seconds: float = _BG_IO_ESCALATION_SECONDS,
     ) -> None:
         self._client = client
         self._temp_store = temp_store
         self._worker_id = worker_id
         self._processing_timeout_s = processing_timeout_seconds
         self._heartbeat_interval_s = heartbeat_interval_seconds
+        self._bg_io_escalation_s = bg_io_escalation_seconds
+        self._active_bg_ops: dict[str, BackgroundFileOperation] = {}
+
+    @property
+    def active_background_operations(self) -> tuple[BackgroundFileOperation, ...]:
+        """Snapshot of currently running or draining background file operations."""
+        return tuple(self._active_bg_ops.values())
+
+    async def _drain_background_op(self, op: BackgroundFileOperation) -> None:
+        """Wait unconditionally until the underlying OS thread has definitively exited.
+
+        ``bg_io_escalation_seconds`` triggers logging/escalation ONLY; it NEVER
+        authorizes closing temp files, unlinking them, or releasing reservations
+        while the background thread can still access them. Repeated
+        ``CancelledError`` signals are absorbed only while draining and re-raised
+        by the caller after resource cleanup completes.
+        """
+        warned = False
+        while not op.task.done():
+            try:
+                if not warned:
+                    await asyncio.wait_for(
+                        asyncio.shield(op.task),
+                        timeout=self._bg_io_escalation_s,
+                    )
+                else:
+                    await asyncio.shield(op.task)
+            except TimeoutError:
+                warned = True
+                op.cleanup_pending = True
+                logger.warning(
+                    "Background file operation still running; retaining temp file and reservation",
+                    extra={
+                        "event": "worker_bg_io_cleanup_pending",
+                        "operation_id": op.operation_id,
+                        "label": op.label,
+                    },
+                )
+            except asyncio.CancelledError:
+                op.cancel_requested = True
+                op.cleanup_pending = True
+                continue
+            except BaseException as exc:
+                op.failed_with = exc
+                break
+        if op.task.done() and not op.task.cancelled():
+            with suppress(BaseException):
+                task_exc = op.task.exception()
+                if task_exc is not None:
+                    op.failed_with = task_exc
+
+    async def _run_tracked_thread_op(
+        self,
+        *,
+        label: str,
+        fn: Callable[[], _T],
+        timeout_seconds: float,
+    ) -> _T:
+        """Execute blocking file I/O in a worker thread with strict lifetime ownership."""
+        task: asyncio.Task[_T] = asyncio.create_task(asyncio.to_thread(fn))
+        op = BackgroundFileOperation(
+            operation_id=uuid4().hex,
+            label=label,
+            task=task,
+        )
+        self._active_bg_ops[op.operation_id] = op
+        try:
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+            except TimeoutError:
+                op.timed_out = True
+                op.cancel_requested = True
+                op.cleanup_pending = not task.done()
+                await self._drain_background_op(op)
+                raise
+            except asyncio.CancelledError:
+                op.cancel_requested = True
+                op.cleanup_pending = not task.done()
+                await self._drain_background_op(op)
+                raise
+            except BaseException as exc:
+                op.failed_with = exc
+                raise
+            return result
+        finally:
+            op.completed = True
+            op.cleanup_pending = False
+            self._active_bg_ops.pop(op.operation_id, None)
 
     async def run(self, envelope: IngestionTransportEnvelopeV1) -> IngestionRunOutcome:
         p = envelope.payload
@@ -317,24 +424,11 @@ class DatasetIngestionRunner:
                             correlation_id=corr,
                         )
                         current_error_stage = "convert"
-                        csv_task = asyncio.create_task(
-                            asyncio.to_thread(
-                                _run_csv_sync, raw_file.path, pq_file, limits, csv_options
-                            )
+                        result = await self._run_tracked_thread_op(
+                            label="csv_to_parquet",
+                            fn=lambda: _run_csv_sync(raw_file.path, pq_file, limits, csv_options),
+                            timeout_seconds=self._processing_timeout_s,
                         )
-                        try:
-                            result = await asyncio.wait_for(
-                                asyncio.shield(csv_task),
-                                timeout=self._processing_timeout_s,
-                            )
-                        except BaseException:
-                            # Wait briefly for worker thread to close file handles before
-                            # temp files are unlinked in finally (prevents Windows WinError 32
-                            # and POSIX unlinked-open-inode leaks during cancellation).
-                            if not csv_task.done():
-                                with suppress(BaseException):
-                                    await asyncio.wait_for(asyncio.shield(csv_task), timeout=2.0)
-                            raise
                         if lease_lost.is_set():
                             return IngestionRunOutcome(
                                 "lease_lost",
@@ -346,7 +440,11 @@ class DatasetIngestionRunner:
                             )
 
                         current_error_stage = "upload_parquet"
-                        pq_sha, pq_size = await asyncio.to_thread(_hash_file_sha256, pq_file.path)
+                        pq_sha, pq_size = await self._run_tracked_thread_op(
+                            label="hash_parquet",
+                            fn=lambda: _hash_file_sha256(pq_file.path),
+                            timeout_seconds=self._processing_timeout_s,
+                        )
                         if pq_size > limits.max_parquet_output_bytes:
                             raise ApiResponseError(
                                 status_code=413,
@@ -364,19 +462,11 @@ class DatasetIngestionRunner:
                         artifact_id: str | None = str(pq_resp["artifact_id"])
                         converted_flag = True
                 else:
-                    pq_task = asyncio.create_task(
-                        asyncio.to_thread(_run_parquet_sync, raw_file.path, limits)
+                    result = await self._run_tracked_thread_op(
+                        label="validate_parquet",
+                        fn=lambda: _run_parquet_sync(raw_file.path, limits),
+                        timeout_seconds=self._processing_timeout_s,
                     )
-                    try:
-                        result = await asyncio.wait_for(
-                            asyncio.shield(pq_task),
-                            timeout=self._processing_timeout_s,
-                        )
-                    except BaseException:
-                        if not pq_task.done():
-                            with suppress(BaseException):
-                                await asyncio.wait_for(asyncio.shield(pq_task), timeout=2.0)
-                        raise
                     if lease_lost.is_set():
                         return IngestionRunOutcome(
                             "lease_lost",

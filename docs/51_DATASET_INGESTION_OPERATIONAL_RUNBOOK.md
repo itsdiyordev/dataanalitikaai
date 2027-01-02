@@ -77,7 +77,7 @@ LIMIT 50;
 ### 3.4. Временная квота `taskiq_worker`
 - `WorkerTempStore` разделяет `reserved_bytes`, `written_bytes` и `available_quota` под единой блокировкой `threading.Lock` (без неограниченного реестра в памяти).
 - Все записи во временные файлы (`.raw` через `InternalIngestionClient.download_raw_to_file(..., sink=...)` и `.parquet` через `pyarrow.parquet.ParquetWriter`) проходят через `QuotaEnforcedBinaryWriter`, который атомарно наращивает резерв (`grow`) **до** записи байтов на диск и проверяет `INGESTION_MAX_TEMP_BYTES` и фактическое свободное место (`shutil.disk_usage` против неиспользованного резерва + прироста).
-- Ограничение: резервирование привязано к владельцу (`owner`); при `CancelledError`/`TimeoutError` раннер выполняет ограниченное (`2.0s`) ожидание завершения фонового потока (`asyncio.shield`), чтобы закрыть файловые дескрипторы перед `unlink()`. Резерв и незавершённые файлы освобождаются в `finally`.
+- Ограничение: резервирование привязано к владельцу (`owner`). При `CancelledError` (включая повторные отмены) или `TimeoutError` раннер (`BackgroundFileOperation` / `_drain_background_op()`) **удерживает** временные файлы, открытые дескрипторы и резервацию до фактического завершения фонового потока (`op.task.done()`). По истечении `2.0s` (`bg_io_escalation_seconds`) фиксируется лог `worker_bg_io_cleanup_pending` (`cleanup_pending=True`) для наблюдаемости/эскалации, **но ресурсы преждевременно не освобождаются**. Закрытие, `unlink()` и однократный `release()` выполняются строго после остановки потока.
 - При росте `STORAGE_WRITE_FAILED` проверить `INGESTION_MAX_TEMP_BYTES`, размер `/tmp` volume и конкурентность воркера.
 
 ---

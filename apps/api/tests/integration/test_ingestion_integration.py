@@ -1575,7 +1575,8 @@ def test_b4_genuine_concurrency_and_lease_safety(tmp_path: Path) -> None:
                 assert storage.exists(art_a_key)
 
             # ------------------------------------------------------------------
-            # B4-B: Two independent Reapers overlapping on one pending_delete
+            # B4-B: Two independent Reapers overlapping deterministically on one
+            #       pending_delete artifact (NO BrokenBarrierError suppression!)
             # ------------------------------------------------------------------
             dup_key = StorageObjectKey.generate()
             storage.put_object(
@@ -1602,28 +1603,57 @@ def test_b4_genuine_concurrency_and_lease_safety(tmp_path: Path) -> None:
                 )
 
             import threading
+            from contextlib import asynccontextmanager
 
+            a_tx1_committed = asyncio.Event()
+            b_tx1_committed = asyncio.Event()
             sync_barrier = threading.Barrier(2, timeout=5.0)
-            delete_calls = 0
             delete_lock = threading.Lock()
+            delete_entries: list[str] = []
+            delete_results: list[bool] = []
 
-            import contextlib
+            class _Tx1CoordinatingSessionFactory:
+                def __init__(self, inner: Any, *, name: str) -> None:
+                    self._inner = inner
+                    self._name = name
+                    self._tx_count = 0
 
-            def _wait_barrier_safely() -> None:
-                with contextlib.suppress(threading.BrokenBarrierError):
-                    sync_barrier.wait()
+                @asynccontextmanager
+                async def __call__(self) -> AsyncIterator[AsyncSession]:
+                    async with self._inner() as session:
+                        yield session
+                    self._tx_count += 1
+                    if self._tx_count == 1:
+                        if self._name == "reaper_1":
+                            # Allow reaper_2 to enter TX 1 after reaper_1 releases row lock
+                            # while status is STILL 'pending_delete'.
+                            a_tx1_committed.set()
+                            await asyncio.wait_for(b_tx1_committed.wait(), timeout=5.0)
+                        else:
+                            b_tx1_committed.set()
+
+            entered_parties: list[str] = []
+            delete_errors: list[str] = []
 
             class _BarrierDeleteStorageProxy:
                 def __init__(self, inner: LocalFilesystemStorageBackend) -> None:
                     self._inner = inner
 
                 def delete_object(self, key: StorageObjectKey) -> bool:
-                    nonlocal delete_calls
-                    # Force both Reapers to overlap inside Storage deletion outside DB TX!
-                    _wait_barrier_safely()
+                    # Both Reapers MUST arrive here or Barrier raises BrokenBarrierError!
+                    party_idx = sync_barrier.wait()
                     with delete_lock:
-                        delete_calls += 1
-                    return self._inner.delete_object(key)
+                        entered_parties.append(f"party-{party_idx}")
+                    try:
+                        res = self._inner.delete_object(key)
+                    except BaseException as exc:
+                        with delete_lock:
+                            delete_errors.append(f"{type(exc).__name__}:{exc}")
+                        raise
+                    with delete_lock:
+                        delete_entries.append(f"party-{party_idx}")
+                        delete_results.append(res)
+                    return res
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
@@ -1631,18 +1661,43 @@ def test_b4_genuine_concurrency_and_lease_safety(tmp_path: Path) -> None:
             proxy_storage = _BarrierDeleteStorageProxy(storage)
             r1 = IngestionReaper(
                 settings=settings,
-                session_factory=mgr.session_factory,
+                session_factory=_Tx1CoordinatingSessionFactory(  # type: ignore[arg-type]
+                    mgr.session_factory, name="reaper_1"
+                ),
                 storage=proxy_storage,  # type: ignore[arg-type]
             )
             r2 = IngestionReaper(
                 settings=settings,
-                session_factory=mgr.session_factory,
+                session_factory=_Tx1CoordinatingSessionFactory(  # type: ignore[arg-type]
+                    mgr.session_factory, name="reaper_2"
+                ),
                 storage=proxy_storage,  # type: ignore[arg-type]
             )
-            res_1, res_2 = await asyncio.gather(r1.run_once(), r2.run_once())
-            # Exactly one Reaper performs the authoritative DB transition to 'deleted'.
-            assert (res_1.deleted_artifacts + res_2.deleted_artifacts) == 1
-            assert delete_calls >= 1
+
+            async def _run_r2_after_r1_tx1() -> str | None:
+                await asyncio.wait_for(a_tx1_committed.wait(), timeout=5.0)
+                return await r2._cleanup_one_artifact()
+
+            out_1, out_2 = await asyncio.gather(
+                r1._cleanup_one_artifact(),
+                _run_r2_after_r1_tx1(),
+            )
+            # Both Reapers deterministically entered Storage.delete_object() together.
+            assert sorted(entered_parties) == ["party-0", "party-1"]
+            assert delete_errors == [], f"Unexpected delete errors: {delete_errors}"
+            assert sorted(delete_entries) == ["party-0", "party-1"]
+            # Design intentionally permits idempotent concurrent physical delete outside
+            # DB TX: assert EXACTLY 2 physical delete invocations in this orchestrated overlap.
+            # On POSIX, exactly one unlink returns True and the peer returns False; on Windows
+            # NTFS, simultaneous DELETE_PENDING unlinks can both return True.
+            import sys
+
+            assert len(delete_results) == 2
+            assert True in delete_results
+            if sys.platform != "win32":
+                assert sorted(delete_results) == [False, True]
+            # Authoritative DB transition to 'deleted' occurs EXACTLY ONCE (.returning(id)).
+            assert sorted([out_1 or "", out_2 or ""]) == ["already_deleted", "deleted"]
             assert not storage.exists(dup_key)
 
             # Repeated execution is strictly idempotent.

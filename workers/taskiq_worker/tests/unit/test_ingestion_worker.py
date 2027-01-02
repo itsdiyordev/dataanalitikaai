@@ -800,3 +800,368 @@ def test_temp_quota_strict_dynamic_growth_and_enforcement(
     assert store_c12.reserved_bytes == 0
     assert store_c12.written_bytes == 0
     assert list(store_c12.root.iterdir()) == []
+
+
+def test_c10_background_thread_cancellation_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic C10-A through C10-E tests for thread-backed cancellation safety."""
+    import json
+    import threading
+
+    import taskiq_worker.ingestion.runner as runner_mod
+    from taskiq_worker.ingestion.temp_store import ManagedTempFile
+
+    tiny_csv = b"id,name\n1,alice\n2,bob\n"
+    tiny_sha = hashlib.sha256(tiny_csv).hexdigest()
+    env = _make_envelope(file_format="csv", sha=tiny_sha, size=len(tiny_csv))
+
+    def _make_handler(
+        *, fail_codes: list[str] | None = None, completed: list[dict[str, Any]] | None = None
+    ) -> Any:
+        def _handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/claim"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "decision": "claimed",
+                        "attempt_id": str(uuid4()),
+                        "lease_token": str(uuid4()),
+                        "lease_expires_at": "2027-01-02T12:05:00Z",
+                        "capability_token": "tok",
+                        "file_format": "csv",
+                        "raw_sha256": tiny_sha,
+                        "raw_file_size_bytes": len(tiny_csv),
+                        "attempt_number": 1,
+                        "processing_limits": {"max_input_bytes": 10_000_000},
+                        "csv_options": {"delimiter": ","},
+                    },
+                )
+            if req.url.path.endswith("/raw"):
+                return httpx.Response(200, content=tiny_csv)
+            if req.url.path.endswith("/status"):
+                return httpx.Response(200, json={"status": "converting"})
+            if req.url.path.endswith("/parquet"):
+                data = req.read()
+                return httpx.Response(
+                    200,
+                    json={
+                        "artifact_id": str(uuid4()),
+                        "parquet_sha256": req.headers["X-Content-SHA256"],
+                        "parquet_file_size_bytes": len(data),
+                    },
+                )
+            if req.url.path.endswith("/complete"):
+                if completed is not None:
+                    completed.append(json.loads(req.read().decode("utf-8")))
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "processed",
+                        "completed_at": "2027-01-02T12:00:05Z",
+                        "idempotent_replay": False,
+                    },
+                )
+            if req.url.path.endswith("/fail"):
+                if fail_codes is not None:
+                    fail_codes.append(json.loads(req.read().decode("utf-8"))["error_code"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "retry_scheduled",
+                        "is_terminal": False,
+                        "next_attempt_at": "2027-01-02T12:05:00Z",
+                        "generation": 2,
+                    },
+                )
+            return httpx.Response(404)
+
+        return _handler
+
+    real_run_csv_sync = runner_mod._run_csv_sync
+
+    # ------------------------------------------------------------------
+    # C10-A: Cancellation while background writer is actively blocked
+    # ------------------------------------------------------------------
+    async def _run_c10a() -> None:
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        writer_finished = threading.Event()
+        captured_path: list[Path] = []
+        writer_ref: list[Any] = []
+        writer_err: list[BaseException] = []
+
+        def _blocking_csv(raw_p: Path, pq_file: ManagedTempFile, _lim: Any, _opt: Any) -> Any:
+            captured_path.append(pq_file.path)
+            with pq_file.open_writer() as w:
+                writer_ref.append(w)
+                w.write(b"PAR1-part1-")
+                w.flush()
+                entered_write.set()
+                assert release_write.wait(timeout=10.0), "test watchdog fired"
+                try:
+                    w.write(b"part2-PAR1")
+                    w.flush()
+                except BaseException as exc:
+                    writer_err.append(exc)
+                    raise
+                finally:
+                    writer_finished.set()
+            return real_run_csv_sync(raw_p, pq_file, _lim, _opt)
+
+        monkeypatch.setattr(runner_mod, "_run_csv_sync", _blocking_csv)
+        store = WorkerTempStore(base_dir=str(tmp_path / "c10a"), max_total_bytes=64 * 1024)
+        runner = DatasetIngestionRunner(
+            client=InternalIngestionClient(
+                base_url="http://api.internal",
+                active_key_id="k1",
+                active_key="worker-secret-over-32-bytes-long-12345",
+                transport=httpx.MockTransport(_make_handler()),
+            ),
+            temp_store=store,
+            worker_id="w-c10a",
+            processing_timeout_seconds=30,
+            heartbeat_interval_seconds=15,
+            bg_io_escalation_seconds=0.05,
+        )
+        task = asyncio.create_task(runner.run(env))
+        # Deterministically wait until the worker thread is inside physical write!
+        while not entered_write.is_set():
+            await asyncio.sleep(0.005)
+
+        task.cancel()
+        # Wait until cancellation enters draining & marks cleanup_pending.
+        while not any(op.cleanup_pending for op in runner.active_background_operations):
+            await asyncio.sleep(0.005)
+
+        # Invariant checks WHILE background writer is still blocked!
+        assert not task.done()
+        assert store.reserved_bytes > 0
+        assert store.active_reservation_count == 1
+        assert len(runner.active_background_operations) == 1
+        assert runner.active_background_operations[0].cancel_requested is True
+        assert captured_path[0].exists()
+        assert not writer_ref[0].closed
+
+        # Now release writer; it MUST complete without descriptor error!
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=10.0)
+
+        assert writer_finished.is_set()
+        assert writer_err == []
+        assert runner.active_background_operations == ()
+        assert store.reserved_bytes == 0
+        assert store.written_bytes == 0
+        assert store.active_reservation_count == 0
+        assert list(store.root.iterdir()) == []
+
+    asyncio.run(_run_c10a())
+
+    # ------------------------------------------------------------------
+    # C10-B: Writer remains blocked PAST the old 2.0s bounded wait
+    # ------------------------------------------------------------------
+    async def _run_c10b() -> None:
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        captured_path: list[Path] = []
+        writer_ref: list[Any] = []
+        writer_err: list[BaseException] = []
+
+        def _slow_csv(raw_p: Path, pq_file: ManagedTempFile, _lim: Any, _opt: Any) -> Any:
+            captured_path.append(pq_file.path)
+            with pq_file.open_writer() as w:
+                writer_ref.append(w)
+                w.write(b"PAR1-slow-")
+                w.flush()
+                entered_write.set()
+                assert release_write.wait(timeout=10.0), "test watchdog fired"
+                try:
+                    w.write(b"done-PAR1")
+                    w.flush()
+                except BaseException as exc:
+                    writer_err.append(exc)
+                    raise
+            return real_run_csv_sync(raw_p, pq_file, _lim, _opt)
+
+        monkeypatch.setattr(runner_mod, "_run_csv_sync", _slow_csv)
+        store = WorkerTempStore(base_dir=str(tmp_path / "c10b"), max_total_bytes=64 * 1024)
+        runner = DatasetIngestionRunner(
+            client=InternalIngestionClient(
+                base_url="http://api.internal",
+                active_key_id="k1",
+                active_key="worker-secret-over-32-bytes-long-12345",
+                transport=httpx.MockTransport(_make_handler()),
+            ),
+            temp_store=store,
+            worker_id="w-c10b",
+            processing_timeout_seconds=30,
+            heartbeat_interval_seconds=15,
+            bg_io_escalation_seconds=2.0,
+        )
+        task = asyncio.create_task(runner.run(env))
+        while not entered_write.is_set():
+            await asyncio.sleep(0.005)
+
+        task.cancel()
+        # Wait specifically until the REAL 2.0s escalation mark is crossed!
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(
+            op.cleanup_pending for op in runner.active_background_operations
+        ):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(2.1)
+
+        # Past old 2.0s window: reservation, writer, and file MUST STILL be alive!
+        assert not task.done()
+        assert store.reserved_bytes > 0
+        assert store.active_reservation_count == 1
+        assert captured_path[0].exists()
+        assert not writer_ref[0].closed
+        assert len(runner.active_background_operations) == 1
+
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=10.0)
+
+        assert writer_err == []
+        assert runner.active_background_operations == ()
+        assert store.reserved_bytes == 0
+        assert store.written_bytes == 0
+        assert store.active_reservation_count == 0
+        assert list(store.root.iterdir()) == []
+
+    asyncio.run(_run_c10b())
+
+    # ------------------------------------------------------------------
+    # C10-C: Write failure (OSError) during active background operation
+    # ------------------------------------------------------------------
+    async def _run_c10c() -> None:
+        fail_codes: list[str] = []
+
+        def _failing_csv(_raw_p: Path, pq_file: ManagedTempFile, _lim: Any, _opt: Any) -> Any:
+            with pq_file.open_writer() as w:
+                w.write(b"partial")
+            raise OSError("simulated disk write failure")
+
+        monkeypatch.setattr(runner_mod, "_run_csv_sync", _failing_csv)
+        store = WorkerTempStore(base_dir=str(tmp_path / "c10c"), max_total_bytes=64 * 1024)
+        runner = DatasetIngestionRunner(
+            client=InternalIngestionClient(
+                base_url="http://api.internal",
+                active_key_id="k1",
+                active_key="worker-secret-over-32-bytes-long-12345",
+                transport=httpx.MockTransport(_make_handler(fail_codes=fail_codes)),
+            ),
+            temp_store=store,
+            worker_id="w-c10c",
+            processing_timeout_seconds=30,
+            heartbeat_interval_seconds=15,
+        )
+        out = await runner.run(env)
+        assert out.status == "retry_scheduled"
+        assert fail_codes == ["API_UNAVAILABLE"]
+        assert runner.active_background_operations == ()
+        assert store.reserved_bytes == 0
+        assert store.written_bytes == 0
+        assert store.active_reservation_count == 0
+        assert list(store.root.iterdir()) == []
+
+    asyncio.run(_run_c10c())
+
+    # ------------------------------------------------------------------
+    # C10-D: Repeated cancellation while draining keeps ownership valid
+    # ------------------------------------------------------------------
+    async def _run_c10d() -> None:
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        captured_path: list[Path] = []
+        writer_ref: list[Any] = []
+
+        def _hold_csv(raw_p: Path, pq_file: ManagedTempFile, _lim: Any, _opt: Any) -> Any:
+            captured_path.append(pq_file.path)
+            with pq_file.open_writer() as w:
+                writer_ref.append(w)
+                w.write(b"PAR1-hold-")
+                w.flush()
+                entered_write.set()
+                assert release_write.wait(timeout=10.0), "test watchdog fired"
+                w.write(b"ok-PAR1")
+                w.flush()
+            return real_run_csv_sync(raw_p, pq_file, _lim, _opt)
+
+        monkeypatch.setattr(runner_mod, "_run_csv_sync", _hold_csv)
+        store = WorkerTempStore(base_dir=str(tmp_path / "c10d"), max_total_bytes=64 * 1024)
+        runner = DatasetIngestionRunner(
+            client=InternalIngestionClient(
+                base_url="http://api.internal",
+                active_key_id="k1",
+                active_key="worker-secret-over-32-bytes-long-12345",
+                transport=httpx.MockTransport(_make_handler()),
+            ),
+            temp_store=store,
+            worker_id="w-c10d",
+            processing_timeout_seconds=30,
+            heartbeat_interval_seconds=15,
+            bg_io_escalation_seconds=0.05,
+        )
+        task = asyncio.create_task(runner.run(env))
+        while not entered_write.is_set():
+            await asyncio.sleep(0.005)
+
+        # Cancel THREE times while the background writer is blocked!
+        task.cancel()
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.sleep(0.02)
+
+        assert not task.done()
+        assert store.active_reservation_count == 1
+        assert store.reserved_bytes > 0
+        assert len(runner.active_background_operations) == 1
+        assert captured_path[0].exists()
+        assert not writer_ref[0].closed
+
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=10.0)
+
+        assert runner.active_background_operations == ()
+        assert store.reserved_bytes == 0
+        assert store.written_bytes == 0
+        assert store.active_reservation_count == 0
+        assert list(store.root.iterdir()) == []
+
+    asyncio.run(_run_c10d())
+
+    # ------------------------------------------------------------------
+    # C10-E: Normal non-cancelled CSV processing regression
+    # ------------------------------------------------------------------
+    monkeypatch.setattr(runner_mod, "_run_csv_sync", real_run_csv_sync)
+    completed: list[dict[str, Any]] = []
+    store_e = WorkerTempStore(base_dir=str(tmp_path / "c10e"), max_total_bytes=64 * 1024)
+    runner_e = DatasetIngestionRunner(
+        client=InternalIngestionClient(
+            base_url="http://api.internal",
+            active_key_id="k1",
+            active_key="worker-secret-over-32-bytes-long-12345",
+            transport=httpx.MockTransport(_make_handler(completed=completed)),
+        ),
+        temp_store=store_e,
+        worker_id="w-c10e",
+        processing_timeout_seconds=30,
+        heartbeat_interval_seconds=15,
+    )
+    out_e = asyncio.run(runner_e.run(env))
+    assert out_e.status == "processed"
+    assert out_e.should_ack is True
+    assert len(completed) == 1
+    assert completed[0]["row_count"] == 2
+    assert completed[0]["converted_to_parquet"] is True
+    assert runner_e.active_background_operations == ()
+    assert store_e.reserved_bytes == 0
+    assert store_e.written_bytes == 0
+    assert store_e.active_reservation_count == 0
+    assert list(store_e.root.iterdir()) == []

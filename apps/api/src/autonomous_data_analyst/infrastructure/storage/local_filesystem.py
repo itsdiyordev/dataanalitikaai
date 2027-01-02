@@ -298,11 +298,16 @@ class LocalFilesystemStorageBackend:
         if blob_path.exists():
             if not blob_path.is_file():
                 raise StorageUnavailableError("Managed object entry is not a regular file.")
-            resolved_blob = blob_path.resolve(strict=True)
+            try:
+                resolved_blob = blob_path.resolve(strict=True)
+            except FileNotFoundError:
+                return None if not create_prefix else (resolved_prefix, blob_path)
             if (
                 not resolved_blob.is_relative_to(self._root_dir)
                 or resolved_blob.parent != resolved_prefix
             ):
+                if os.name == "nt" and not blob_path.exists():
+                    return None if not create_prefix else (resolved_prefix, blob_path)
                 raise StorageUnavailableError("Managed object escapes configured root.")
             return resolved_prefix, resolved_blob
 
@@ -599,6 +604,12 @@ class LocalFilesystemStorageBackend:
             os.unlink(blob_path)
         except FileNotFoundError:
             return False
+        except PermissionError as exc:
+            # On Windows NTFS, unlinking a file concurrently marked DELETE_PENDING
+            # can raise PermissionError instead of FileNotFoundError.
+            if os.name == "nt" and not blob_path.exists():
+                return False
+            raise StorageDeleteError("Unable to delete storage object.") from exc
         except OSError as exc:
             raise StorageDeleteError("Unable to delete storage object.") from exc
 

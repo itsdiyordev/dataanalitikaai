@@ -6,6 +6,18 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4 corrective remediation]` — 2027-01-02 (TASK 2.4 — B4-B Deterministic Concurrency & C10 Thread Cancellation Safety)
+
+> *Корректирующая ремедиация на baseline `4a48a97`. Закрыты два финальных замечания независимого ревью: детерминированное доказательство перекрытия двух `IngestionReaper` в `B4-B` (включая выявленный при 25× прогоне race Windows NTFS `DELETE_PENDING` в `LocalFilesystemStorageBackend`) и безопасный жизненный цикл временных файлов/резерваций при отмене `asyncio.to_thread()` (`BackgroundFileOperation`). `ING-DEC-01`–`ING-DEC-06` остаются `APPROVED`; `OD-006`/`OD-008`/`OD-014` остаются `OPEN`; миграции (`0011`) и `uv.lock` не менялись. TASK 2.5 не начата.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **C10 background thread cancellation safety (`workers/taskiq_worker/src/taskiq_worker/ingestion/runner.py`):** все три вызова `asyncio.to_thread()` (`csv_to_parquet`, `hash_parquet`, `validate_parquet`) переведены на `BackgroundFileOperation` + `_run_tracked_thread_op()` + `_drain_background_op()`. При `CancelledError` (включая повторные отмены) и `TimeoutError` писатель, файл и резервация остаются валидными и удерживаются до `op.task.done()`; `bg_io_escalation_seconds=2.0` используется только для логирования `worker_bg_io_cleanup_pending` и флага `cleanup_pending=True`, никогда для преждевременного освобождения.
+- **B4-B deterministic Reaper concurrency (`test_ingestion_integration.py`, `local_filesystem.py`):** убрано подавление `BrokenBarrierError`, добавлена детерминированная координация завершения `TX 1` перед входом в `delete_object()`, строгие проверки `entered_parties == ["party-0", "party-1"]`, `delete_errors == []`, `len(delete_results) == 2`, `sorted([out_1, out_2]) == ["already_deleted", "deleted"]` (на POSIX дополнительно `sorted(delete_results) == [False, True]`). В `LocalFilesystemStorageBackend` закрыты два реальных race на Windows NTFS при одновременном `unlink()` (`FileNotFoundError` в `resolve(strict=True)` и `PermissionError` при исчезнувшем `DELETE_PENDING` файле) без ослабления symlink/traversal-проверок.
+- **Регрессионные тесты:** добавлены детерминированные `C10-A`–`C10-E` в `workers/taskiq_worker/tests/unit/test_ingestion_worker.py` (включая блокировку писателя дольше `2.0s` и тройную отмену); `B4` и `C10` проверены по 25 последовательных прогонов.
+- **Документация:** актуализированы `docs/47`, `docs/49`, `docs/50`, `docs/51` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.4 final remediation]` — 2027-01-02 (TASK 2.4 — Final Audit Remediation: B4 Concurrency & Strict Temp Quota)
 
 > *Финальная ремедиация на baseline `e009754` по итогам независимого аудита `TASK 2.4`. Закрыты замечания по реальной конкурентности `B4` и строгому принудительному ограничению совокупной временной квоты воркера при фактической записи (вкл. динамический рост Parquet больше CSV и очистку при `CancelledError`). `ING-DEC-01`–`ING-DEC-06` остаются `APPROVED`; `OD-006`/`OD-008`/`OD-014` остаются `OPEN`; схема миграций `0011` и `uv.lock` не менялись. TASK 2.5 не начата.*
