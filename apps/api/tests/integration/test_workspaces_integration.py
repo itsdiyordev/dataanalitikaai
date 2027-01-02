@@ -22,6 +22,8 @@ from sqlalchemy.exc import IntegrityError
 from autonomous_data_analyst.bootstrap.app import create_app
 from autonomous_data_analyst.bootstrap.config import AppEnv, Settings, get_settings
 from autonomous_data_analyst.infrastructure.database import DatabaseManager, session_scope
+from autonomous_data_analyst.modules.audit.repository import AuditRepository
+from autonomous_data_analyst.modules.audit.service import AuditService
 from autonomous_data_analyst.modules.identity.errors import EmailAlreadyExistsError
 from autonomous_data_analyst.modules.identity.models import User
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
@@ -166,7 +168,7 @@ def test_migration_0004_backfill_downgrade_reupgrade_and_constraints(migrated_ws
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0005_enforce_workspace_owner_fk"
+                    assert rev == "0006_create_audit_events"
 
                     ws_rows = (
                         (
@@ -304,6 +306,7 @@ def test_atomic_provisioning_rollback_and_concurrent_registration(migrated_ws_db
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=failing_provisioner,
+                audit_recorder=AuditService(AuditRepository()),
             )
             with pytest.raises(RuntimeError, match="simulated workspace db failure"):
                 async with session_scope(mgr.session_factory) as s:
@@ -335,6 +338,7 @@ def test_atomic_provisioning_rollback_and_concurrent_registration(migrated_ws_db
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=real_provisioner,
+                audit_recorder=AuditService(AuditRepository()),
             )
 
             async def try_reg(email: str) -> str:
@@ -467,7 +471,9 @@ def test_cross_tenant_isolation_api_contract_and_fail_closed_context(
                     assert spoof_jwt.json()["data"]["role"] == "owner"
 
                     # Membership-backed authorization guard blocks cross-tenant UUID probes
-                    ws_svc = WorkspaceService(WorkspaceRepository())
+                    ws_svc = WorkspaceService(
+                        WorkspaceRepository(), AuditService(AuditRepository())
+                    )
                     async with session_scope(mgr.session_factory) as s:
                         with pytest.raises(WorkspaceAccessDeniedError) as err_other:
                             await ws_svc.authorize_workspace_access(
@@ -551,9 +557,9 @@ def test_cross_tenant_isolation_api_contract_and_fail_closed_context(
                     )
                     with pytest.raises(WorkspaceAccessDeniedError):
                         async with session_scope(mgr.session_factory) as s:
-                            await WorkspaceService(fake_repo).resolve_personal_context(
-                                s, user_id=user_b
-                            )
+                            await WorkspaceService(
+                                fake_repo, AuditService(AuditRepository())
+                            ).resolve_personal_context(s, user_id=user_b)
 
                     # User B remains completely unaffected
                     still_b = await client.get(
@@ -858,7 +864,7 @@ def test_composite_owner_fk_rejects_mismatched_owner_and_preserves_cascades(
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0005_enforce_workspace_owner_fk"
+                    assert rev == "0006_create_audit_events"
                     assert (
                         await conn.execute(text("SELECT count(*) FROM public.workspaces"))
                     ).scalar_one() == 1

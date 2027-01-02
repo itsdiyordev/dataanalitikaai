@@ -16,6 +16,8 @@ from autonomous_data_analyst.bootstrap.middleware import RequestContextMiddlewar
 from autonomous_data_analyst.infrastructure.database.engine import DatabaseManager
 from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import create_storage_backend
+from autonomous_data_analyst.modules.audit.repository import AuditRepository
+from autonomous_data_analyst.modules.audit.service import AuditService
 from autonomous_data_analyst.modules.identity import router as auth_router
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
 from autonomous_data_analyst.modules.identity.tokens import JWTService
@@ -107,6 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else None
     )
     app.state.workspace_provisioner = WorkspaceProvisioningService(WorkspaceRepository())
+    app.state.audit_service = AuditService(AuditRepository())
 
     # Middleware runs in reverse order of registration: RequestContextMiddleware
     # is added last so it wraps CORS and every route with a trace ID and timing.

@@ -6,6 +6,23 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.10]` — 2027-01-02 (TASK 1.10 — Base Audit Trail Foundation)
+
+> *Реализована базовая основа append-only, hash-chained журнала аудита (`FR-083`, `SEC-019`, `BCM-14`, `MOD-28`) с миграцией `0006_create_audit_events`, триггерами защиты, ролью `ada_audit_writer` и транзакционной интеграцией `auth.*` / `workspace.access.denied`.*
+
+### Добавлено (Added)
+- **Модуль `modules/audit/`:** `AuditEvent` (JSONB `metadata`, без FK на `users`/`workspaces`), `AuditStatus`, `AuditAction`, `AuditEventInput` (строгая валидация и фильтрация секретов/PII/IP), `AuditRecorder`, каноническая сериализация SHA-256 (`sha256-v1`), `AuditRepository` (`pg_advisory_xact_lock`), `AuditService`, `get_audit_service()`.
+- **Миграция Alembic `0006_create_audit_events`:** таблица, ограничения целостности и размера JSONB (4096 байт), `UNIQUE(chain_scope_key, chain_position)`, индексы, триггеры `BEFORE UPDATE OR DELETE` и `BEFORE TRUNCATE` (`restrict_violation`).
+- **DBA-скрипт:** `infra/postgres/02_create_audit_writer_role.sql` (роль `ada_audit_writer` `NOLOGIN`, только `SELECT`/`INSERT`).
+- **Интеграция событий:** 7 событий `auth.*` (`AuthService`) и `workspace.access.denied` (`WorkspaceService`) в тех же транзакциях для успешных операций и с явным коммитом для отклонённых/заблокированных событий.
+- **Тесты:** `tests/unit/test_audit_unit.py` и `tests/integration/test_audit_integration.py` (триггеры, `SET LOCAL ROLE ada_audit_writer`, конкурентный append без форков, trace ID, отсутствие утечек секретов, выживаемость при удалении user/workspace, откат при сбое аудита).
+- **Документация:** [42_BASE_AUDIT_IMPLEMENTATION.md](./42_BASE_AUDIT_IMPLEMENTATION.md), обновлены `docs/17`, `docs/21`, `docs/24`, `docs/25`, `README.md`.
+
+### Примечание о границах
+- `AC-FR-083` покрывает фундамент; события `dataset.uploaded`, `dataset.deleted`, `sql.execution.blocked`, `sql.execution.allowed` и Phase 4 функции (`FR-084`, `FR-085`, `FR-093`) отложены.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.9.1]` — 2027-01-02 (TASK 1.9.1 — Personal Workspace Owner Membership Integrity)
 
 > *Инвариант владения персональным workspace закреплён на уровне PostgreSQL составным внешним ключом `fk_workspace_memberships_workspace_owner` (`0005_enforce_workspace_owner_fk`).*

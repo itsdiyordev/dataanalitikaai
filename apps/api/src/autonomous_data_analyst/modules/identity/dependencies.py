@@ -6,6 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from autonomous_data_analyst.bootstrap.config import Settings
 from autonomous_data_analyst.infrastructure.database.dependencies import get_db_session
 from autonomous_data_analyst.infrastructure.redis.client import RedisManager
+from autonomous_data_analyst.modules.audit.errors import AuditWriteError
+from autonomous_data_analyst.modules.audit.ports import AuditRecorder
 from autonomous_data_analyst.modules.identity.errors import (
     AuthNotConfiguredError,
     InvalidTokenError,
@@ -66,6 +68,13 @@ def get_workspace_provisioner(request: Request) -> PersonalWorkspaceProvisioner:
     return provisioner  # type: ignore[return-value]
 
 
+def get_audit_recorder(request: Request) -> AuditRecorder:
+    recorder: object = getattr(request.app.state, "audit_service", None)
+    if recorder is None or not callable(getattr(recorder, "record_event", None)):
+        raise AuditWriteError("Audit service is not configured.")
+    return recorder  # type: ignore[return-value]
+
+
 def get_auth_service(
     request: Request,
     settings: Settings = Depends(get_app_settings),  # noqa: B008
@@ -73,6 +82,7 @@ def get_auth_service(
     jwt_service: JWTService = Depends(get_jwt_service),  # noqa: B008
     rate_limiter: RedisRateLimiter = Depends(get_rate_limiter),  # noqa: B008
     workspace_provisioner: PersonalWorkspaceProvisioner = Depends(get_workspace_provisioner),  # noqa: B008
+    audit_recorder: AuditRecorder = Depends(get_audit_recorder),  # noqa: B008
 ) -> AuthService:
     return AuthService(
         settings=settings,
@@ -82,6 +92,7 @@ def get_auth_service(
         token_service=jwt_service,
         rate_limiter=rate_limiter,
         workspace_provisioner=workspace_provisioner,
+        audit_recorder=audit_recorder,
     )
 
 

@@ -40,7 +40,7 @@
 | **Analytics Worker isolation** | **`SEC-028`** | Выделенный `non-root` контейнер/процесс без неограниченного интернета, ограниченный read-only mount, CPU/RAM/timeout квоты; **gate для M2** |
 | **LLM privacy** | `SEC-021`, `SEC-022`, `NFR-013` | Передача только `Schema Context Pack` и ограниченных агрегатов; no-training API (`OD-005`); политика PII-маскирования (`OD-010`) |
 | **Secrets** | `SEC-018` | Секреты только через env / secret manager; отсутствие ключей в репозитории/фронтенде/логах; шифрование credentials будущих коннекторов |
-| **Audit integrity** | `SEC-019`, `SEC-027`, `FR-083`, `FR-093` | Append-only таблица `audit_events`, DB-роль приложения без `UPDATE`/`DELETE`, `hash-chain` проверка целостности (Phase 4); честная оговорка о DBA/superuser |
+| **Audit integrity** | `SEC-019`, `SEC-027`, `FR-083`, `FR-093` | **Фундамент реализован (`TASK 1.10`):** append-only таблица `audit_events` (без FK на `users`/`workspaces`), триггеры на `UPDATE`/`DELETE`/`TRUNCATE`, SHA-256 `hash-chain` с `pg_advisory_xact_lock`, ручная роль `ada_audit_writer` (`SELECT`/`INSERT` only). `AC-FR-083` частично покрыт (события `dataset.*`/`sql.*` и `FR-093` — будущие задачи); честная оговорка о DBA/superuser |
 | **Rate limiting** | `SEC-004`, `AIR-012` | Счетчики в Redis: auth-эндпоинты, upload, AI-запросы, плюс дневные/месячные лимиты LLM-токенов |
 | **Resource exhaustion** | `FR-049`, `SEC-025`, `SEC-028` | Таймауты HTTP/worker/SQL, лимиты размера/строк/колонок/zip-bomb, квоты хранилища и concurrency, `LIMIT` на выдачу строк |
 

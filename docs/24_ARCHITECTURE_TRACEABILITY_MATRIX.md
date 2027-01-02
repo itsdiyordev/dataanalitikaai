@@ -76,5 +76,5 @@
 | `ADR-006` (`OD-012`), `FR-091` | `BCM-15`, `FEM-13`, `response_language` в `BCM-08` |
 | `ADR-007` (`OD-009`), `SEC-011`–`014`, `SEC-026`, **`SEC-028`** | `BCM-10`, `WRK-03` (`Analytics Worker`), `20_AI_AND_ANALYTICS_ARCHITECTURE.md`, `21_SECURITY_ARCHITECTURE.md`, DuckDB Feasibility Spike |
 | `ADR-008`, `FR-019`, `FR-026`–`028`, `AIR-009`, `NFR-034`–`035` | `dataset_versions`, `Evidence Graph`, `19_DATABASE_AND_DATA_ARCHITECTURE.md` |
-| `SEC-019`, `SEC-027`, `FR-083`–`085`, `FR-093` | `BCM-14`, `audit_events` (`prev_hash`/`entry_hash`), `21_SECURITY_ARCHITECTURE.md` |
+| `SEC-019`, `SEC-027`, `FR-083`–`085`, `FR-093` | `BCM-14`, `audit_events` (`prev_hash`/`entry_hash`), `modules/audit/` (`TASK 1.10` foundation: `FR-083`/`SEC-019` partial, `AC-FR-083` ждёт `dataset.*`/`sql.*`; `FR-084`/`085`/`093` — Phase 4), `docs/42_BASE_AUDIT_IMPLEMENTATION.md`, `21_SECURITY_ARCHITECTURE.md` |
 | `AIR-001`–`012`, `FR-052`–`054`, `SEC-015`, `016`, `021`, `022` | `BCM-07`, `BCM-08`, `prompt_versions`, `llm_usage_records`, `05_ai_analysis_sequence.md` |

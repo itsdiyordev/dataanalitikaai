@@ -6,6 +6,12 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from autonomous_data_analyst.modules.audit.ports import AuditRecorder
+from autonomous_data_analyst.modules.audit.schemas import (
+    AuditAction,
+    AuditEventInput,
+    AuditStatus,
+)
 from autonomous_data_analyst.modules.workspaces.context import WorkspaceContext, WorkspaceRole
 from autonomous_data_analyst.modules.workspaces.errors import WorkspaceAccessDeniedError
 from autonomous_data_analyst.modules.workspaces.models import Workspace
@@ -71,8 +77,37 @@ class WorkspaceProvisioningService:
 class WorkspaceService:
     """Resolves verified, fail-closed ``WorkspaceContext`` strictly from PostgreSQL."""
 
-    def __init__(self, repository: WorkspaceRepository) -> None:
+    def __init__(
+        self,
+        repository: WorkspaceRepository,
+        audit_recorder: AuditRecorder,
+    ) -> None:
         self._repository = repository
+        self._audit = audit_recorder
+
+    async def _record_access_denied(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        workspace_id: UUID | None,
+        resource_id: str | None,
+        reason: str,
+    ) -> None:
+        """Persist a blocked workspace-access audit record before raising 403."""
+        await self._audit.record_event(
+            session,
+            AuditEventInput(
+                action_type=AuditAction.WORKSPACE_ACCESS_DENIED.value,
+                resource_type="workspace",
+                resource_id=resource_id,
+                status=AuditStatus.BLOCKED,
+                actor_user_id=user_id,
+                workspace_id=workspace_id,
+                metadata={"reason": reason},
+            ),
+        )
+        await session.commit()
 
     async def resolve_personal_context(
         self,
@@ -87,12 +122,26 @@ class WorkspaceService:
         """
         workspaces = await self._repository.list_personal_workspaces_for_owner(session, user_id)
         if len(workspaces) == 0:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=None,
+                resource_id=None,
+                reason="workspace_missing",
+            )
             logger.warning(
                 "Personal workspace missing for authenticated user",
                 extra={"event": "workspace_context_missing", "user_id": str(user_id)},
             )
             raise WorkspaceAccessDeniedError()
         if len(workspaces) > 1:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=None,
+                resource_id=None,
+                reason="workspace_ambiguous",
+            )
             logger.error(
                 "Ambiguous personal workspace state detected",
                 extra={
@@ -105,6 +154,13 @@ class WorkspaceService:
 
         workspace = workspaces[0]
         if workspace.status != "active" or workspace.owner_user_id != user_id:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="workspace_inactive_or_mismatch",
+            )
             logger.warning(
                 "Personal workspace inactive or ownership mismatch",
                 extra={
@@ -121,6 +177,13 @@ class WorkspaceService:
             user_id=user_id,
         )
         if membership is None or membership.status != "active":
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="membership_missing_or_inactive",
+            )
             logger.warning(
                 "Active workspace membership missing",
                 extra={
@@ -134,6 +197,13 @@ class WorkspaceService:
         try:
             role = WorkspaceRole(membership.role)
         except ValueError:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="role_invalid",
+            )
             logger.error(
                 "Unsupported workspace membership role encountered",
                 extra={
@@ -145,6 +215,13 @@ class WorkspaceService:
             raise WorkspaceAccessDeniedError() from None
 
         if role is not WorkspaceRole.OWNER:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="role_mismatch",
+            )
             logger.warning(
                 "Personal workspace membership role mismatch",
                 extra={
@@ -183,6 +260,15 @@ class WorkspaceService:
             user_id=user_id,
         )
         if pair is None:
+            # Record in global scope (workspace_id=None) so callers cannot create
+            # unbounded per-UUID chain scopes by probing random workspace IDs.
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=None,
+                resource_id=str(workspace_id),
+                reason="access_denied",
+            )
             logger.warning(
                 "Unauthorized workspace access attempt blocked",
                 extra={"event": "workspace_access_denied", "user_id": str(user_id)},
@@ -190,6 +276,13 @@ class WorkspaceService:
             raise WorkspaceAccessDeniedError()
         workspace, membership = pair
         if workspace.workspace_type == "personal" and workspace.owner_user_id != user_id:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="ownership_mismatch",
+            )
             logger.warning(
                 "Personal workspace ownership mismatch blocked",
                 extra={
@@ -202,6 +295,13 @@ class WorkspaceService:
         try:
             role = WorkspaceRole(membership.role)
         except ValueError:
+            await self._record_access_denied(
+                session,
+                user_id=user_id,
+                workspace_id=workspace.id,
+                resource_id=str(workspace.id),
+                reason="role_invalid",
+            )
             raise WorkspaceAccessDeniedError() from None
 
         return WorkspaceContext(

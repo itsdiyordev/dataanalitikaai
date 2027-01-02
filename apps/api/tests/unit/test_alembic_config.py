@@ -28,8 +28,8 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
     _ = capsys
     cfg = _make_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0005_enforce_workspace_owner_fk"]
-    assert len(list(scripts.walk_revisions())) == 5
+    assert scripts.get_heads() == ["0006_create_audit_events"]
+    assert len(list(scripts.walk_revisions())) == 6
     metadata = get_target_metadata()
     assert metadata is Base.metadata
     assert {
@@ -39,7 +39,16 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
         "refresh_tokens",
         "workspaces",
         "workspace_memberships",
+        "audit_events",
     }.issubset(metadata.tables.keys())
+    audit_table = metadata.tables["audit_events"]
+    assert len(audit_table.foreign_key_constraints) == 0
+    assert {c.name for c in audit_table.constraints if c.name} >= {
+        "uq_audit_events_scope_position",
+        "ck_audit_events_status_allowlist",
+        "ck_audit_events_chain_position_positive",
+        "ck_audit_events_chain_scope_matches_workspace",
+    }
     membership_fks = {
         fk.name: (
             [el.parent.name for el in fk.elements],

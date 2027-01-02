@@ -1,8 +1,8 @@
 # Autonomous AI Data Analyst Platform
 
-> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.9.1 — Personal Workspace Owner Integrity)`
+> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.10 — Base Audit Trail Foundation)`
 >
-> Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, фикс heartbeat TASK 1.8.1.2), **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5–1.7.5.1; **успешно проходит на `ubuntu-24.04`**), **Authentication Foundation** (`modules/identity/`, TASK 1.8–1.8.1) и **Personal Workspace / Membership / `WorkspaceContext`** (`modules/workspaces/`, `FR-086`, TASK 1.9). Base Audit (`TASK 1.10`), DuckDB sandbox (`TASK 1.11`), Upload API, ECharts, S3-адаптер, PostgreSQL RLS (`OD-014`) и командный RBAC (`FR-087`, Phase 4) **не** реализованы.
+> Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, фикс heartbeat TASK 1.8.1.2), **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5–1.7.5.1; **успешно проходит на `ubuntu-24.04`**), **Authentication Foundation** (`modules/identity/`, TASK 1.8–1.8.1), **Personal Workspace / Membership / `WorkspaceContext`** (`modules/workspaces/`, `FR-086`, TASK 1.9–1.9.1) и **Base Audit Trail Foundation** (`modules/audit/`, `FR-083`, `SEC-019`, `BCM-14`, TASK 1.10). DuckDB sandbox (`TASK 1.11`), Upload API, ECharts, S3-адаптер, PostgreSQL RLS (`OD-014`), командный RBAC (`FR-087`, Phase 4) и Audit Center / `FR-084` / `FR-085` / `FR-093` (Phase 4) **не** реализованы.
 
 ---
 
@@ -20,7 +20,7 @@
 
 | Параметр | Значение |
 |---|---|
-| **Текущая задача** | Task 1.9.1 — Enforce Personal Workspace Owner Membership Integrity at Database Level |
+| **Текущая задача** | Task 1.10 — Base Audit Trail Foundation (`FR-083`, `SEC-019`, `BCM-14`, `MOD-28`) |
 | **Версия baseline продуктов** | `v1.0.0-baseline` (утвержденная документация Phase 0, **не** релиз ПО) |
 | **Реализованные фундаменты** | Backend (`docs/26`), Frontend (`docs/27`), Database (`docs/28`), Storage (`docs/29`–`30`), Dev Infra / Redis / Taskiq (`docs/31`–`32`), Transactional Outbox & Dispatcher (`docs/33`–`37`), Linux CI (`docs/38`–`39`, зеленый на `ubuntu-24.04`), Authentication (`docs/40`), Personal Workspace & `WorkspaceContext` (`docs/41`) |
 | **Base Audit, Upload API, DuckDB, AI, ECharts, RLS, Team RBAC** | Не реализованы (Phase 1 продолжается) |
@@ -87,6 +87,7 @@
 | 39 | [docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md](./docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md) | Аудит `actionlint v1.7.12` / `ShellCheck v0.12.0`, YAML 1.2, `compose.ci.yml`, security hardening |
 | 40 | [docs/40_AUTHENTICATION_FOUNDATION.md](./docs/40_AUTHENTICATION_FOUNDATION.md) | Фундамент аутентификации (`BCM-01`, `OD-002`): Argon2id, JWT, refresh rotation, replay, CSRF, rate limit |
 | 41 | [docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md](./docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md) | Персональный workspace (`FR-086`, `MOD-29`), членство, `WorkspaceContext`, атомарная регистрация, backfill `0004`, составной FK `0005` |
+| 42 | [docs/42_BASE_AUDIT_IMPLEMENTATION.md](./docs/42_BASE_AUDIT_IMPLEMENTATION.md) | Основа append-only hash-chain аудита (`FR-083`, `SEC-019`, `BCM-14`, `MOD-28`), миграция `0006`, триггеры, роль `ada_audit_writer` |
 | Dev | [CONTRIBUTING.md](./CONTRIBUTING.md) | Правила именования, веток, коммитов, секретов, тестирования |
 | ADR | [docs/architecture/adr/ADR-001-mvp-scope.md](./docs/architecture/adr/ADR-001-mvp-scope.md) | 8 ADR: **6 ACCEPTED**, **2 ACCEPTED (PARTIAL SCOPE)** — `OD-006` и `OD-008` остаются `OPEN` |
 | Диаграммы | [docs/architecture/diagrams/01_c4_system_context.md](./docs/architecture/diagrams/01_c4_system_context.md) | 8 Mermaid-диаграмм (C4, Backend, Data Flow, AI Sequence, Outbox, Security, Deployment) |

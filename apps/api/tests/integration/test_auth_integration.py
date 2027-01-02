@@ -26,6 +26,8 @@ from sqlalchemy.exc import IntegrityError
 from autonomous_data_analyst.bootstrap.app import create_app
 from autonomous_data_analyst.bootstrap.config import AppEnv, Settings, get_settings
 from autonomous_data_analyst.infrastructure.database import DatabaseManager, session_scope
+from autonomous_data_analyst.modules.audit.repository import AuditRepository
+from autonomous_data_analyst.modules.audit.service import AuditService
 from autonomous_data_analyst.modules.identity.csrf import set_auth_cookies
 from autonomous_data_analyst.modules.identity.errors import (
     RateLimiterUnavailableError,
@@ -104,10 +106,10 @@ def _run_alembic_auth_cycle(url: str) -> str:
         cfg = Config(str(API_ROOT / "alembic.ini"))
         command.upgrade(cfg, "head")
         # Verify reversible downgrade to 0002 preserves users/refresh_tokens/outbox_events,
-        # then re-upgrade to 0005 (head).
+        # then re-upgrade to 0006 (head).
         command.downgrade(cfg, "0002_create_identity_auth_tables")
         command.upgrade(cfg, "head")
-        return "0005_enforce_workspace_owner_fk"
+        return "0006_create_audit_events"
     finally:
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -176,7 +178,7 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                 rev = await conn.run_sync(
                     lambda sync_conn: MigrationContext.configure(sync_conn).get_current_revision()
                 )
-                assert rev == "0005_enforce_workspace_owner_fk"
+                assert rev == "0006_create_audit_events"
                 tables = set(
                     (
                         await conn.execute(
@@ -548,6 +550,7 @@ def test_concurrent_refresh_atomic_and_revokes_on_race(migrated_auth_db: str) ->
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(
@@ -837,6 +840,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc_setup.register(
@@ -898,6 +902,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             svc_b = AuthService(
                 settings=settings,
@@ -907,6 +912,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
 
             async def run_tx_a_replay_rt1() -> str:
@@ -979,6 +985,7 @@ def test_scenario_b_descendant_commits_before_replay_revokes_all(migrated_auth_d
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(
@@ -1056,6 +1063,7 @@ def test_scenario_c_logout_vs_concurrent_descendant_refresh(migrated_auth_db: st
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             svc_rf = AuthService(
                 settings=settings,
@@ -1065,6 +1073,7 @@ def test_scenario_c_logout_vs_concurrent_descendant_refresh(migrated_auth_db: st
                 token_service=jwt_svc,
                 rate_limiter=rl,
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc_lo.register(
@@ -1160,6 +1169,7 @@ def test_scenario_d_mixed_family_stress_invariants(migrated_auth_db: str) -> Non
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
                 workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
+                audit_recorder=AuditService(AuditRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(

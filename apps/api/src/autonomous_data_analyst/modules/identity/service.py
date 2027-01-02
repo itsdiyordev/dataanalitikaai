@@ -15,6 +15,12 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autonomous_data_analyst.bootstrap.config import Settings
+from autonomous_data_analyst.modules.audit.ports import AuditRecorder
+from autonomous_data_analyst.modules.audit.schemas import (
+    AuditAction,
+    AuditEventInput,
+    AuditStatus,
+)
 from autonomous_data_analyst.modules.identity.csrf import verify_csrf_server_binding
 from autonomous_data_analyst.modules.identity.errors import (
     AccountDisabledError,
@@ -71,6 +77,7 @@ class AuthService:
         token_service: AccessTokenService,
         rate_limiter: RateLimiter,
         workspace_provisioner: PersonalWorkspaceProvisioner,
+        audit_recorder: AuditRecorder,
     ) -> None:
         self._settings = settings
         self._users = user_repo
@@ -79,8 +86,16 @@ class AuthService:
         self._tokens = token_service
         self._rate_limiter = rate_limiter
         self._workspace_provisioner = workspace_provisioner
+        self._audit = audit_recorder
 
-    async def _enforce_rate_limit(self, *, bucket: str, identifier: str, limit: int) -> None:
+    async def _enforce_rate_limit(
+        self,
+        session: AsyncSession,
+        *,
+        bucket: str,
+        identifier: str,
+        limit: int,
+    ) -> None:
         allowed = await self._rate_limiter.check_and_increment(
             bucket=bucket,
             identifier=identifier,
@@ -88,11 +103,46 @@ class AuthService:
             window_seconds=self._settings.auth_rate_limit_window_seconds,
         )
         if not allowed:
+            await self._audit.record_event(
+                session,
+                AuditEventInput(
+                    action_type=AuditAction.AUTH_RATE_LIMIT_EXCEEDED.value,
+                    resource_type="rate_limit",
+                    resource_id=bucket,
+                    status=AuditStatus.BLOCKED,
+                    actor_user_id=None,
+                    workspace_id=None,
+                    metadata={"bucket": bucket},
+                ),
+            )
+            await session.commit()
             logger.warning(
                 "Authentication rate limit exceeded",
                 extra={"event": "auth_rate_limited", "bucket": bucket},
             )
             raise AuthRateLimitedError()
+
+    async def _record_login_failure(
+        self,
+        session: AsyncSession,
+        *,
+        actor_user_id: UUID | None,
+        reason: str,
+    ) -> None:
+        """Persist failed-login audit record before raising an auth exception."""
+        await self._audit.record_event(
+            session,
+            AuditEventInput(
+                action_type=AuditAction.AUTH_LOGIN_FAILED.value,
+                resource_type="auth_attempt",
+                resource_id=None,
+                status=AuditStatus.FAILED,
+                actor_user_id=actor_user_id,
+                workspace_id=None,
+                metadata={"reason": reason},
+            ),
+        )
+        await session.commit()
 
     async def register(
         self,
@@ -105,6 +155,7 @@ class AuthService:
     ) -> User:
         """Register a new local user with Argon2id hashing and DB-enforced uniqueness."""
         await self._enforce_rate_limit(
+            session,
             bucket="auth:register:ip",
             identifier=client_ip,
             limit=self._settings.auth_register_rate_limit_per_ip,
@@ -121,12 +172,25 @@ class AuthService:
                 locale=locale,
                 now=now,
             )
-            # Atomic FR-086 provisioning: User + Personal Workspace + Owner Membership
-            # commit together in a single PostgreSQL transaction.
+            # Atomic FR-086 + FR-083 provisioning: User + Personal Workspace +
+            # Owner Membership + Audit Event commit together in one transaction.
             await self._workspace_provisioner.provision_personal_workspace(
                 session,
                 user_id=user.id,
                 locale=locale,
+                now=now,
+            )
+            await self._audit.record_event(
+                session,
+                AuditEventInput(
+                    action_type=AuditAction.AUTH_REGISTRATION_SUCCEEDED.value,
+                    resource_type="user",
+                    resource_id=str(user.id),
+                    status=AuditStatus.ALLOWED,
+                    actor_user_id=user.id,
+                    workspace_id=None,
+                    metadata={"auth_provider": "local", "locale": locale},
+                ),
                 now=now,
             )
             await session.commit()
@@ -161,6 +225,7 @@ class AuthService:
     ) -> IssuedSession:
         """Authenticate local credentials, establish refresh-token family, and issue JWT."""
         await self._enforce_rate_limit(
+            session,
             bucket="auth:login:ip",
             identifier=client_ip,
             limit=self._settings.auth_login_rate_limit_per_ip,
@@ -169,6 +234,9 @@ class AuthService:
             email_normalized = normalize_email(raw_email)
         except ValueError:
             await self._hasher.verify_dummy(raw_password)
+            await self._record_login_failure(
+                session, actor_user_id=None, reason="invalid_credentials"
+            )
             logger.info(
                 "Authentication failed",
                 extra={"event": "auth_login_failed", "reason": "invalid_credentials"},
@@ -176,6 +244,7 @@ class AuthService:
             raise InvalidCredentialsError() from None
 
         await self._enforce_rate_limit(
+            session,
             bucket="auth:login:account",
             identifier=email_normalized,
             limit=self._settings.auth_login_rate_limit_per_account,
@@ -184,6 +253,9 @@ class AuthService:
         user = await self._users.get_by_email_normalized(session, email_normalized)
         if user is None or user.auth_provider != "local" or user.password_hash is None:
             await self._hasher.verify_dummy(raw_password)
+            await self._record_login_failure(
+                session, actor_user_id=None, reason="invalid_credentials"
+            )
             logger.info(
                 "Authentication failed",
                 extra={"event": "auth_login_failed", "reason": "invalid_credentials"},
@@ -192,6 +264,9 @@ class AuthService:
 
         password_ok = await self._hasher.verify_password(user.password_hash, raw_password)
         if not password_ok:
+            await self._record_login_failure(
+                session, actor_user_id=user.id, reason="invalid_credentials"
+            )
             logger.info(
                 "Authentication failed",
                 extra={
@@ -203,6 +278,9 @@ class AuthService:
             raise InvalidCredentialsError()
 
         if not user.is_active:
+            await self._record_login_failure(
+                session, actor_user_id=user.id, reason="account_disabled"
+            )
             logger.warning(
                 "Disabled account login rejected",
                 extra={"event": "auth_disabled_account_rejected", "user_id": str(user.id)},
@@ -246,6 +324,19 @@ class AuthService:
         )
         access_token, _ = self._tokens.issue_access_token(
             user_id=user.id, auth_provider=user.auth_provider, now=now
+        )
+        await self._audit.record_event(
+            session,
+            AuditEventInput(
+                action_type=AuditAction.AUTH_LOGIN_SUCCEEDED.value,
+                resource_type="session_family",
+                resource_id=str(family_id),
+                status=AuditStatus.ALLOWED,
+                actor_user_id=user.id,
+                workspace_id=None,
+                metadata={"auth_provider": user.auth_provider},
+            ),
+            now=now,
         )
         await session.commit()
 
@@ -313,6 +404,19 @@ class AuthService:
                 family=family,
                 revoked_at=now,
                 reason="replay_detected",
+            )
+            await self._audit.record_event(
+                session,
+                AuditEventInput(
+                    action_type=AuditAction.AUTH_REFRESH_REPLAY_DETECTED.value,
+                    resource_type="session_family",
+                    resource_id=str(family.id),
+                    status=AuditStatus.BLOCKED,
+                    actor_user_id=token_row.user_id,
+                    workspace_id=None,
+                    metadata={"revoked_count": revoked_count},
+                ),
+                now=now,
             )
             await session.commit()
             logger.warning(
@@ -396,6 +500,19 @@ class AuthService:
         access_token, _ = self._tokens.issue_access_token(
             user_id=user.id, auth_provider=user.auth_provider, now=now
         )
+        await self._audit.record_event(
+            session,
+            AuditEventInput(
+                action_type=AuditAction.AUTH_REFRESH_SUCCEEDED.value,
+                resource_type="session_family",
+                resource_id=str(family.id),
+                status=AuditStatus.ALLOWED,
+                actor_user_id=user.id,
+                workspace_id=None,
+                metadata={"auth_provider": user.auth_provider},
+            ),
+            now=now,
+        )
         await session.commit()
 
         logger.info(
@@ -452,6 +569,20 @@ class AuthService:
             revoked_at=now,
             reason="logout",
         )
+        if revoked_count > 0:
+            await self._audit.record_event(
+                session,
+                AuditEventInput(
+                    action_type=AuditAction.AUTH_LOGOUT_SUCCEEDED.value,
+                    resource_type="session_family",
+                    resource_id=str(family.id),
+                    status=AuditStatus.ALLOWED,
+                    actor_user_id=token_row.user_id,
+                    workspace_id=None,
+                    metadata={"revoked_count": revoked_count},
+                ),
+                now=now,
+            )
         await session.commit()
         logger.info(
             "Session family revoked on logout",

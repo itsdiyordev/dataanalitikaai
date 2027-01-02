@@ -1,9 +1,10 @@
 """FastAPI dependencies resolving WorkspaceContext strictly from DB membership (TASK 1.9)."""
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autonomous_data_analyst.infrastructure.database.dependencies import get_db_session
+from autonomous_data_analyst.modules.audit.errors import AuditWriteError
 from autonomous_data_analyst.modules.identity.dependencies import get_current_user
 from autonomous_data_analyst.modules.identity.ports import AuthenticatedUser
 from autonomous_data_analyst.modules.workspaces.context import (
@@ -15,9 +16,12 @@ from autonomous_data_analyst.modules.workspaces.repository import WorkspaceRepos
 from autonomous_data_analyst.modules.workspaces.service import WorkspaceService
 
 
-def get_workspace_service() -> WorkspaceService:
-    """Return a WorkspaceService backed by WorkspaceRepository."""
-    return WorkspaceService(WorkspaceRepository())
+def get_workspace_service(request: Request) -> WorkspaceService:
+    """Return a WorkspaceService backed by WorkspaceRepository and AuditRecorder."""
+    recorder: object = getattr(request.app.state, "audit_service", None)
+    if recorder is None or not callable(getattr(recorder, "record_event", None)):
+        raise AuditWriteError("Audit service is not configured.")
+    return WorkspaceService(WorkspaceRepository(), recorder)  # type: ignore[arg-type]
 
 
 async def get_current_workspace_context(
