@@ -721,7 +721,133 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   # ----------------------------------------------------------------------------
-  # 7. Single Required Status Check Gate (configure in GitHub Branch Protection)
+  # 7. Isolated CSV / Parquet Processing Engine (packages/tabular_processing/)
+  # ----------------------------------------------------------------------------
+  tabular-processing:
+    name: Tabular Processing Engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install uv 0.14.0
+        uses: astral-sh/setup-uv@803947b9bd8e9f986429fa0c5a41c367cd732b41 # v7.2.1
+        with:
+          version: "0.14.0"
+          enable-cache: true
+          cache-dependency-glob: "packages/tabular_processing/uv.lock"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify lockfile and sync Tabular Processing environment
+        working-directory: packages/tabular_processing
+        run: |
+          set -euo pipefail
+          uv lock --check
+          uv sync --frozen --all-groups
+
+      - name: Verify no forbidden imports or dependencies
+        working-directory: packages/tabular_processing
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast
+          import tomllib
+          from pathlib import Path
+
+          toml = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          deps = toml.get("project", {}).get("dependencies", [])
+          assert deps == ["pyarrow==27.0.0"], f"Unexpected runtime deps: {deps!r}"
+
+          forbidden_roots = {
+              "autonomous_data_analyst",
+              "fastapi",
+              "starlette",
+              "sqlalchemy",
+              "psycopg",
+              "redis",
+              "taskiq",
+              "jwt",
+              "argon2",
+              "duckdb",
+              "openai",
+              "anthropic",
+              "google",
+              "httpx",
+          }
+          for path in sorted(Path("src").rglob("*.py")):
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split(".")[0]
+                          assert root not in forbidden_roots, f"{path}: forbidden import {alias.name}"
+                  elif isinstance(node, ast.ImportFrom) and node.module:
+                      root = node.module.split(".")[0]
+                      assert root not in forbidden_roots, f"{path}: forbidden import {node.module}"
+          print("Tabular Processing Engine isolation check: OK")
+          PY
+
+      - name: Run Ruff lint, format check, and strict mypy
+        working-directory: packages/tabular_processing
+        run: |
+          set -euo pipefail
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check .
+          uv run --frozen mypy src
+
+      - name: Run Tabular Processing test suite
+        working-directory: packages/tabular_processing
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          uv run --frozen pytest -v -rs -W default --junitxml=test-results/tabular-junit.xml
+
+      - name: Append sanitized JUnit summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          path = Path("packages/tabular_processing/test-results/tabular-junit.xml")
+          out = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          lines = ["### Tabular Processing Engine (`packages/tabular_processing`)"]
+          if not path.is_file():
+              lines.append("- JUnit report not generated.")
+          else:
+              root = ET.parse(path).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              time_s = sum(float(s.attrib.get("time", 0.0)) for s in suites)
+              lines.append(
+                  f"- Tests: **{tests}** | Failures: **{failures}** | Errors: **{errors}** "
+                  f"| Skipped: **{skipped}** | Duration: **{time_s:.2f}s**"
+              )
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n\n")
+          PY
+
+      - name: Upload sanitized Tabular Processing JUnit report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tabular-processing-junit-report
+          path: packages/tabular_processing/test-results/tabular-junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  # ----------------------------------------------------------------------------
+  # 8. Single Required Status Check Gate (configure in GitHub Branch Protection)
   # ----------------------------------------------------------------------------
   ci-required:
     name: CI Required Checks
@@ -732,6 +858,7 @@ jobs:
       - outbox-dispatcher
       - frontend
       - analytics-worker-spike
+      - tabular-processing
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -744,6 +871,7 @@ jobs:
           RESULT_DISPATCHER: ${{ needs.outbox-dispatcher.result }}
           RESULT_FRONTEND: ${{ needs.frontend.result }}
           RESULT_SPIKE: ${{ needs.analytics-worker-spike.result }}
+          RESULT_TABULAR: ${{ needs.tabular-processing.result }}
         run: |
           set -euo pipefail
           echo "compose-validate: ${RESULT_COMPOSE}"
@@ -752,12 +880,14 @@ jobs:
           echo "outbox-dispatcher: ${RESULT_DISPATCHER}"
           echo "frontend: ${RESULT_FRONTEND}"
           echo "analytics-worker-spike: ${RESULT_SPIKE}"
+          echo "tabular-processing: ${RESULT_TABULAR}"
           if [ "${RESULT_COMPOSE}" != "success" ] || \
              [ "${RESULT_API}" != "success" ] || \
              [ "${RESULT_WORKER}" != "success" ] || \
              [ "${RESULT_DISPATCHER}" != "success" ] || \
              [ "${RESULT_FRONTEND}" != "success" ] || \
-             [ "${RESULT_SPIKE}" != "success" ]; then
+             [ "${RESULT_SPIKE}" != "success" ] || \
+             [ "${RESULT_TABULAR}" != "success" ]; then
             echo "ERROR: One or more mandatory CI jobs did not succeed." >&2
             exit 1
           fi

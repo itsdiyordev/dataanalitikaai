@@ -6,6 +6,21 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.3]` — 2027-01-02 (TASK 2.3 — CSV / Parquet Processing Engine)
+
+> *Реализована изолированная переиспользуемая библиотека **`packages/tabular_processing/`** (`pyarrow==27.0.0`, без миграций БД и без интеграции в async ingestion — TASK 2.4 не начата). TASK 2.1 и TASK 2.2 приняты (`dc0af40`).*
+
+### Добавлено (Added)
+- **Пакет `packages/tabular_processing/`:** `errors.py` (`ProcessingErrorCode`, 18 кодов), `limits.py` (`ProcessingLimits`), `models.py` (`CsvProcessingOptions`, `ProcessingResult`, `ProcessingStats`, `ColumnSchema`), `schema.py` (allowlist плоских типов Arrow, отказ nested/extension типов вкл. `ARROW:extension:name`, канонический `schema_json`), `csv_processor.py` (`pyarrow.csv.open_csv`, строгий UTF-8 + BOM + потоковый контроль кавычек, инкрементальный `ParquetWriter` `zstd`/`2.6`), `parquet_processor.py` (preflight + полный проход `iter_batches`, `page_checksum_verification=True`, Thrift/depth-лимиты), `processor.py`.
+- **Тесты:** 55 unit/integration/streaming/security тестов (`pytest`), AST-проверка границ импортов.
+- **CI:** добавлен 8-й обязательный job `Tabular Processing Engine` (`tabular-processing`) в `.github/workflows/ci.yml` и подключён в `CI Required Checks`.
+- **Документация:** создан [46_CSV_PARQUET_PROCESSING_ENGINE.md](./46_CSV_PARQUET_PROCESSING_ENGINE.md), обновлены `README.md` и `docs/13_CHANGELOG.md`.
+
+### Вне области
+- Taskiq ingestion (TASK 2.4), XLSX (`OD-008` `OPEN`), Profiling, Data Quality, production DuckDB (`SEC-028`), Dataset list/search/preview/delete API, Frontend UI, LLM/AI.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.2 remediation round 3]` — 2027-01-02 (TASK 2.2 — Round 3 Hardening)
 
 > *Устранены 3 оставшихся замечания P2 третьего ревью TASK 2.2 (`0dbf921`): кросс-валидация интервала продления аренды, защита активных `in_progress`-попыток при сверке и согласованная политика `pending_object_key` для `downgrade()` на реальных завершённых загрузках.*

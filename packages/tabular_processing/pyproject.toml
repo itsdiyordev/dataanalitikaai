@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autonomous-data-analyst-tabular-processing"
+version = "0.1.0"
+description = "Isolated, deterministic, resource-bounded CSV and Parquet processing engine (TASK 2.3)."
+requires-python = ">=3.12"
+dependencies = [
+    "pyarrow==27.0.0",
+]
+
+# STRICT ARCHITECTURAL BOUNDARY (TASK 2.3):
+# Permitted direct runtime dependency ONLY: `pyarrow==27.0.0` (aligned with
+# `workers/analytics_worker/pyproject.toml`).
+# Do NOT add `autonomous_data_analyst`, FastAPI, SQLAlchemy, Psycopg,
+# PostgreSQL clients, Redis, Taskiq, JWT/auth modules, LLM SDKs, or DuckDB.
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=8.3.0",
+    "ruff>=0.11.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tabular_processing"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["src", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
