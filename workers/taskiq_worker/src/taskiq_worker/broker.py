@@ -15,12 +15,14 @@ Architecture constraints (ADR-003, TASK 1.7.1):
 - This module MUST NOT import FastAPI or ``autonomous_data_analyst``.
 """
 
+import asyncio
 import logging
 import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import suppress
 from typing import Any
+from uuid import uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import LockError, RedisError
@@ -80,8 +82,16 @@ class ReliableRedisStreamBroker(RedisStreamBroker):
             timeout=self.unacknowledged_lock_timeout,
             blocking=False,
         )
+        attempt_token = uuid4().hex.encode()
+        acquired = False
         try:
-            acquired = await lock.acquire(blocking=False)
+            acquired = await lock.acquire(blocking=False, token=attempt_token)
+        except asyncio.CancelledError:
+            # Cancellation may arrive after Redis executed SET NX PX but before acquire()
+            # returned; release only our own unique token via Lua compare-and-delete.
+            with suppress(LockError, RedisError, TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(lock.do_release(attempt_token)), timeout=2.0)
+            raise
         except RedisError as exc:
             logger.warning(
                 "Pending-message recovery lock error",
@@ -150,8 +160,8 @@ class ReliableRedisStreamBroker(RedisStreamBroker):
             )
             return []
         finally:
-            with suppress(LockError, RedisError):
-                await lock.release()
+            with suppress(LockError, RedisError, TimeoutError):
+                await asyncio.wait_for(asyncio.shield(lock.release()), timeout=2.0)
 
     async def listen(self) -> AsyncGenerator[AckableMessage, None]:
         """Yield new stream deliveries and periodically recover idle pending entries.

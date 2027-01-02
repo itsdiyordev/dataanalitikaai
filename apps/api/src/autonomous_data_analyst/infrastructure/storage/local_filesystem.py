@@ -535,9 +535,12 @@ class LocalFilesystemStorageBackend:
                 if hasher is not None:
                     hasher.update(chunk)
                 yield chunk
-            if normalized_expected is not None and hasher is not None:
-                if not digests_match(hasher.hexdigest(), normalized_expected):
-                    raise StorageIntegrityMismatchError()
+            if (
+                normalized_expected is not None
+                and hasher is not None
+                and not digests_match(hasher.hexdigest(), normalized_expected)
+            ):
+                raise StorageIntegrityMismatchError()
         finally:
             handle.close()
 

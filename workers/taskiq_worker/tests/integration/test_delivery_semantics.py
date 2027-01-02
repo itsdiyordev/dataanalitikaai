@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Coroutine
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -93,20 +94,28 @@ def _spawn_worker(
         text=True,
         env=env,
         creationflags=flags,
+        start_new_session=(sys.platform != "win32"),
     )
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Forcefully kill Taskiq supervisor and its spawned child worker process."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True,
+        )
+    else:
+        # Taskiq spawns non-daemon child workers via multiprocessing ("spawn");
+        # kill the entire POSIX process group so no orphan worker survives.
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _stop_worker(proc: subprocess.Popen[str], *, force: bool = False) -> None:
     if proc.poll() is None:
         if force:
-            if sys.platform == "win32":
-                # Taskiq spawns a child worker process; kill the whole tree on Windows.
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True,
-                )
-            else:
-                proc.kill()
+            _kill_process_tree(proc)
         elif sys.platform == "win32":
             proc.send_signal(signal.CTRL_BREAK_EVENT)
         else:
@@ -114,13 +123,7 @@ def _stop_worker(proc: subprocess.Popen[str], *, force: bool = False) -> None:
         try:
             proc.wait(timeout=8.0)
         except subprocess.TimeoutExpired:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True,
-                )
-            else:
-                proc.kill()
+            _kill_process_tree(proc)
             proc.wait(timeout=5.0)
     if proc.stdout is not None:
         proc.stdout.close()
@@ -397,6 +400,16 @@ def test_recovery_lock_expiration_and_multi_worker_recovery() -> None:
                 while time.monotonic() < deadline and await _pending_count(rc, q, g) != 0:
                     await asyncio.sleep(0.05)
                 assert await _pending_count(rc, q, g) == 0
+                assert await rc.get(lock_key) != "stale-lock-token"
+                # Stop active recovery loops cleanly before asserting no leaked lock key,
+                # avoiding a race where the peer worker briefly holds its own lock scan.
+                _stop_worker(worker_b)
+                worker_b = None
+                _stop_worker(worker_c)
+                worker_c = None
+                lock_deadline = time.monotonic() + 2.0
+                while time.monotonic() < lock_deadline and await rc.exists(lock_key) != 0:
+                    await asyncio.sleep(0.05)
                 assert await rc.exists(lock_key) == 0
                 count = int(await rc.get(f"{mk}:count") or "0")
                 assert count == 2, (
