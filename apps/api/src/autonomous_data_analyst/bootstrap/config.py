@@ -214,9 +214,26 @@ class Settings(BaseSettings):
         ge=1,
         le=1000,
     )
+    auth_rate_limit_hmac_key: SecretStr | None = Field(
+        default=None, alias="AUTH_RATE_LIMIT_HMAC_KEY"
+    )
     auth_rate_limit_fail_closed: bool | None = Field(
         default=None, alias="AUTH_RATE_LIMIT_FAIL_CLOSED"
     )
+
+    @field_validator("auth_rate_limit_hmac_key", mode="before")
+    @classmethod
+    def validate_rate_limit_hmac_key(cls, value: object) -> object:
+        """Reject short (<32 byte) HMAC keys when explicitly configured."""
+        if value is None:
+            return None
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else str(value)
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if len(stripped.encode("utf-8")) < 32:
+            raise ValueError("AUTH_RATE_LIMIT_HMAC_KEY must be at least 32 bytes.")
+        return stripped
 
     @field_validator("jwt_signing_key", mode="before")
     @classmethod
@@ -401,6 +418,13 @@ class Settings(BaseSettings):
                 raise ValueError("JWT_SIGNING_KEY must not use a placeholder value in production.")
             if not self.auth_cookie_secure:
                 raise ValueError("AUTH_COOKIE_SECURE must be true in production.")
+            if self.auth_rate_limit_hmac_key is None:
+                raise ValueError("AUTH_RATE_LIMIT_HMAC_KEY is required in production.")
+            rl_key_lower = self.auth_rate_limit_hmac_key.get_secret_value().lower()
+            if "change_me" in rl_key_lower or "placeholder" in rl_key_lower:
+                raise ValueError(
+                    "AUTH_RATE_LIMIT_HMAC_KEY must not use a placeholder value in production."
+                )
         if self.api_cors_allow_credentials and "*" in self.api_cors_origins:
             raise ValueError(
                 "Wildcard CORS origin '*' cannot be used when API_CORS_ALLOW_CREDENTIALS is true."

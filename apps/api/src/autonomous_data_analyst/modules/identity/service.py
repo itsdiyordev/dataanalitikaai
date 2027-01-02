@@ -209,6 +209,13 @@ class AuthService:
         raw_refresh = generate_opaque_token(32)
         raw_csrf = generate_opaque_token(32)
 
+        await self._refresh_tokens.create_family(
+            session,
+            family_id=family_id,
+            user_id=user.id,
+            created_at=now,
+            expires_at=family_expires_at,
+        )
         await self._refresh_tokens.insert_token(
             session,
             user_id=user.id,
@@ -248,26 +255,44 @@ class AuthService:
         raw_refresh_token: str | None,
         presented_csrf_token: str,
     ) -> IssuedSession:
-        """Atomically rotate a refresh token with row locking and replay family revocation."""
+        """Atomically rotate a refresh token under strict family-level serialization.
+
+        Lock order (deadlock-free):
+            1. Unlocked lookup of ``family_id`` by ``token_hash``.
+            2. ``SELECT ... FROM refresh_token_families WHERE id = :fid FOR UPDATE``.
+            3. ``SELECT ... FROM refresh_tokens WHERE token_hash = :hash FOR UPDATE``.
+        """
         if not raw_refresh_token:
             raise RefreshTokenInvalidError()
 
         token_digest = hash_token_sha256(raw_refresh_token)
-        now = datetime.now(UTC)
-        token_row = await self._refresh_tokens.get_by_hash_for_update(session, token_digest)
-        if token_row is None:
+        family_id = await self._refresh_tokens.get_family_id_by_hash(session, token_digest)
+        if family_id is None:
             logger.info(
                 "Refresh rejected (unknown token)",
                 extra={"event": "auth_refresh_failed", "reason": "unknown_token"},
             )
             raise RefreshTokenInvalidError()
 
-        # Check replay BEFORE returning any error: presenting a consumed or revoked
-        # token revokes the entire family (including newly issued descendants).
-        if token_row.consumed_at is not None or token_row.revoked_at is not None:
+        # Acquire family lock FIRST so concurrent replay / rotation / logout strictly serialize.
+        family = await self._refresh_tokens.lock_family_for_update(session, family_id)
+        if family is None:
+            raise RefreshTokenInvalidError()
+
+        now = datetime.now(UTC)
+        token_row = await self._refresh_tokens.get_by_hash_for_update(session, token_digest)
+        if token_row is None:
+            raise RefreshTokenInvalidError()
+
+        # Check authoritative family revocation AND token consumed/revoked state.
+        if (
+            family.revoked_at is not None
+            or token_row.consumed_at is not None
+            or token_row.revoked_at is not None
+        ):
             revoked_count = await self._refresh_tokens.revoke_family(
                 session,
-                family_id=token_row.family_id,
+                family=family,
                 revoked_at=now,
                 reason="replay_detected",
             )
@@ -277,16 +302,20 @@ class AuthService:
                 extra={
                     "event": "auth_refresh_replay_detected",
                     "user_id": str(token_row.user_id),
-                    "family_id": str(token_row.family_id),
+                    "family_id": str(family.id),
                     "revoked_count": revoked_count,
                 },
             )
             raise RefreshTokenReplayError()
 
-        if token_row.expires_at <= now or token_row.family_expires_at <= now:
+        if (
+            family.expires_at <= now
+            or token_row.expires_at <= now
+            or token_row.family_expires_at <= now
+        ):
             await self._refresh_tokens.revoke_family(
                 session,
-                family_id=token_row.family_id,
+                family=family,
                 revoked_at=now,
                 reason="expired",
             )
@@ -296,7 +325,7 @@ class AuthService:
                 extra={
                     "event": "auth_refresh_failed",
                     "user_id": str(token_row.user_id),
-                    "family_id": str(token_row.family_id),
+                    "family_id": str(family.id),
                     "reason": "expired",
                 },
             )
@@ -311,7 +340,7 @@ class AuthService:
         if user is None or not user.is_active:
             await self._refresh_tokens.revoke_family(
                 session,
-                family_id=token_row.family_id,
+                family=family,
                 revoked_at=now,
                 reason="user_disabled",
             )
@@ -321,27 +350,27 @@ class AuthService:
                 extra={
                     "event": "auth_disabled_account_rejected",
                     "user_id": str(token_row.user_id),
-                    "family_id": str(token_row.family_id),
+                    "family_id": str(family.id),
                 },
             )
             raise RefreshTokenInvalidError()
 
-        # Rotate atomically within the locked transaction, capped by absolute family expiry.
+        # Rotate atomically within the locked family transaction, capped by absolute expiry.
         new_refresh = generate_opaque_token(32)
         new_csrf = generate_opaque_token(32)
         new_expires_at = min(
             now + timedelta(seconds=self._settings.refresh_token_idle_ttl_seconds),
-            token_row.family_expires_at,
+            family.expires_at,
         )
         new_row = await self._refresh_tokens.insert_token(
             session,
             user_id=user.id,
-            family_id=token_row.family_id,
+            family_id=family.id,
             token_hash=hash_token_sha256(new_refresh),
             csrf_token_hash=hash_token_sha256(new_csrf),
             issued_at=now,
             expires_at=new_expires_at,
-            family_expires_at=token_row.family_expires_at,
+            family_expires_at=family.expires_at,
         )
         token_row.consumed_at = now
         token_row.replaced_by_id = new_row.id
@@ -356,7 +385,7 @@ class AuthService:
             extra={
                 "event": "auth_refresh_succeeded",
                 "user_id": str(user.id),
-                "family_id": str(token_row.family_id),
+                "family_id": str(family.id),
             },
         )
         return IssuedSession(
@@ -375,11 +404,19 @@ class AuthService:
         raw_refresh_token: str | None,
         presented_csrf_token: str | None,
     ) -> bool:
-        """Idempotently revoke the refresh-token family bound to the presented cookie."""
+        """Idempotently revoke the refresh-token family under the same family-level lock."""
         if not raw_refresh_token:
             return False
 
         token_digest = hash_token_sha256(raw_refresh_token)
+        family_id = await self._refresh_tokens.get_family_id_by_hash(session, token_digest)
+        if family_id is None:
+            return False
+
+        family = await self._refresh_tokens.lock_family_for_update(session, family_id)
+        if family is None:
+            return False
+
         token_row = await self._refresh_tokens.get_by_hash_for_update(session, token_digest)
         if token_row is None:
             return False
@@ -393,7 +430,7 @@ class AuthService:
         now = datetime.now(UTC)
         revoked_count = await self._refresh_tokens.revoke_family(
             session,
-            family_id=token_row.family_id,
+            family=family,
             revoked_at=now,
             reason="logout",
         )
@@ -403,7 +440,7 @@ class AuthService:
             extra={
                 "event": "auth_session_revoked",
                 "user_id": str(token_row.user_id),
-                "family_id": str(token_row.family_id),
+                "family_id": str(family.id),
                 "revoked_count": revoked_count,
             },
         )

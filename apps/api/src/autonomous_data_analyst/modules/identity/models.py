@@ -67,6 +67,29 @@ class User(Base):
     updated_at: Mapped[UpdatedAtUTC]
 
 
+class RefreshTokenFamily(Base):
+    """Stable per-session parent row serializing all family-level mutations via FOR UPDATE."""
+
+    __tablename__ = "refresh_token_families"
+    __table_args__ = (
+        Index("ix_refresh_token_families_user_active", "user_id", "revoked_at"),
+        Index("ix_refresh_token_families_expires_at", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revocation_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class RefreshToken(Base):
     """Persistent hashed refresh token supporting atomic rotation and replay detection."""
 
@@ -101,7 +124,11 @@ class RefreshToken(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    family_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    family_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("refresh_token_families.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     csrf_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     issued_at: Mapped[datetime] = mapped_column(

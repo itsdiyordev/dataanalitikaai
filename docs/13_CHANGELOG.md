@@ -6,6 +6,18 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.8.1]` — 2027-01-02 (TASK 1.8.1 — Authentication Concurrency & Browser Security Hardening)
+
+> *Сериализация мутаций семейств refresh-токенов через `refresh_token_families`, keyed HMAC-SHA256 для Redis rate limiter, фиксация same-origin контракта и актуализация `README.md`.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Сериализация семейств (`0003_add_refresh_token_families`):** добавлена таблица `refresh_token_families` (с backfill и FK `refresh_tokens.family_id → refresh_token_families.id`). Единый порядок блокировок: чтение `family_id` → `refresh_token_families FOR UPDATE` → `refresh_tokens FOR UPDATE`. Исключена `READ COMMITTED` гонка `RT1 replay` vs `RT2→RT3 rotation` и `logout` vs `RT2→RT3`.
+- **Rate limiter (`rate_limit.py`):** переход с plain SHA-256 на **keyed HMAC-SHA256** (`AUTH_RATE_LIMIT_HMAC_KEY`, обязательный в `production`).
+- **Детерминированные тесты:** добавлены Scenario A (replay vs rotation с `asyncio.Event`), Scenario B (descendant commit → replay), Scenario C (logout vs rotation), Scenario D (10 смешанных раундов), same-origin production CSRF тест (`https://app.example.com`).
+- **Документация:** обновлены `docs/40_AUTHENTICATION_FOUNDATION.md` (same-origin Вариант A, порядок блокировок, HMAC rotation) и `README.md` (устранено устаревшее описание CI и Auth).
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.8]` — 2027-01-02 (TASK 1.8 — Authentication Foundation)
 
 > *Реализован фундамент аутентификации (`BCM-01`, `OD-002` / `ADR-002`) в `apps/api/src/autonomous_data_analyst/modules/identity/` с миграцией `0002_create_identity_auth_tables`.*

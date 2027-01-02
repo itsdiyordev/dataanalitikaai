@@ -1,13 +1,18 @@
-"""Atomic Redis authentication rate limiter using SHA-256 hashed identifiers (SEC-004)."""
+"""Atomic Redis authentication rate limiter using keyed HMAC-SHA256 identifiers (SEC-004)."""
 
 import hashlib
+import hmac
 import logging
 from typing import Any, cast
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from autonomous_data_analyst.modules.identity.errors import RateLimiterUnavailableError
+from autonomous_data_analyst.bootstrap.config import Settings
+from autonomous_data_analyst.modules.identity.errors import (
+    AuthNotConfiguredError,
+    RateLimiterUnavailableError,
+)
 
 logger = logging.getLogger("autonomous_data_analyst.auth.rate_limit")
 
@@ -21,9 +26,27 @@ return current
 """
 
 
-def _hash_identifier(identifier: str) -> str:
-    """Never place raw email addresses or IPs in Redis keys."""
-    return hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+def resolve_rate_limit_hmac_key(settings: Settings) -> bytes:
+    """Return the HMAC key for Redis rate-limit identifier hashing.
+
+    - In production, ``Settings`` requires an independent ``AUTH_RATE_LIMIT_HMAC_KEY``.
+    - In dev/test, if unset, derives a domain-separated subkey from ``JWT_SIGNING_KEY``
+      (or raises ``AuthNotConfiguredError`` if neither secret is configured).
+    """
+    if settings.auth_rate_limit_hmac_key is not None:
+        return settings.auth_rate_limit_hmac_key.get_secret_value().encode("utf-8")
+    if settings.jwt_signing_key is not None:
+        return hmac.new(
+            settings.jwt_signing_key.get_secret_value().encode("utf-8"),
+            b"ada:auth-rate-limit-hmac:v1",
+            hashlib.sha256,
+        ).digest()
+    raise AuthNotConfiguredError("Rate-limit HMAC key is not configured.")
+
+
+def hmac_identifier(hmac_key: bytes, identifier: str) -> str:
+    """Compute keyed HMAC-SHA256 so leaked Redis keys cannot be trivially enumerated."""
+    return hmac.new(hmac_key, identifier.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class RedisRateLimiter:
@@ -33,9 +56,11 @@ class RedisRateLimiter:
         self,
         redis_client: Redis | None,
         *,
+        hmac_key: bytes,
         fail_closed: bool,
     ) -> None:
         self._redis = redis_client
+        self._hmac_key = hmac_key
         self._fail_closed = fail_closed
 
     async def check_and_increment(
@@ -56,7 +81,7 @@ class RedisRateLimiter:
                 raise RateLimiterUnavailableError()
             return True
 
-        key = f"ada:rl:{bucket}:{_hash_identifier(identifier)}"
+        key = f"ada:rl:{bucket}:{hmac_identifier(self._hmac_key, identifier)}"
         window_ms = max(1, window_seconds) * 1000
         try:
             raw_count = await cast(

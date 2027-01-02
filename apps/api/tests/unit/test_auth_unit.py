@@ -225,6 +225,8 @@ def test_email_normalization_and_opaque_tokens() -> None:
 def test_auth_settings_invariants() -> None:
     with pytest.raises(ValidationError, match="at least 32 bytes"):
         Settings(_env_file=None, JWT_SIGNING_KEY="short-key")
+    with pytest.raises(ValidationError, match="at least 32 bytes"):
+        Settings(_env_file=None, AUTH_RATE_LIMIT_HMAC_KEY="short-hmac")
     with pytest.raises(ValidationError, match="IDLE_TTL"):
         Settings(
             _env_file=None,
@@ -235,3 +237,26 @@ def test_auth_settings_invariants() -> None:
         Settings(_env_file=None, AUTH_COOKIE_SAMESITE="none", AUTH_COOKIE_SECURE=False)
     with pytest.raises(ValidationError, match="MIN_LENGTH"):
         Settings(_env_file=None, AUTH_PASSWORD_MIN_LENGTH=80, AUTH_PASSWORD_MAX_LENGTH=64)
+
+
+def test_rate_limit_hmac_differs_from_plain_sha256() -> None:
+    import hashlib
+
+    from autonomous_data_analyst.modules.identity.rate_limit import (
+        hmac_identifier,
+        resolve_rate_limit_hmac_key,
+    )
+
+    email = "alice@example.com"
+    plain_sha = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    key_a = b"a" * 32
+    key_b = b"b" * 32
+    mac_a = hmac_identifier(key_a, email)
+    mac_b = hmac_identifier(key_b, email)
+    assert len(mac_a) == 64
+    assert mac_a != plain_sha
+    assert mac_a != mac_b
+
+    derived = resolve_rate_limit_hmac_key(Settings(_env_file=None, JWT_SIGNING_KEY=TEST_KEY))
+    assert derived != TEST_KEY.encode("utf-8")
+    assert hmac_identifier(derived, email) != plain_sha

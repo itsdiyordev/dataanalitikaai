@@ -12,7 +12,10 @@ from autonomous_data_analyst.modules.identity.errors import (
 )
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
 from autonomous_data_analyst.modules.identity.ports import AuthenticatedUser
-from autonomous_data_analyst.modules.identity.rate_limit import RedisRateLimiter
+from autonomous_data_analyst.modules.identity.rate_limit import (
+    RedisRateLimiter,
+    resolve_rate_limit_hmac_key,
+)
 from autonomous_data_analyst.modules.identity.repository import (
     RefreshTokenRepository,
     UserRepository,
@@ -43,7 +46,12 @@ def get_rate_limiter(request: Request) -> RedisRateLimiter:
     settings = get_app_settings(request)
     redis_manager: object = getattr(request.app.state, "redis_manager", None)
     client = redis_manager.client if isinstance(redis_manager, RedisManager) else None
-    return RedisRateLimiter(client, fail_closed=settings.rate_limit_fail_closed)
+    hmac_key = resolve_rate_limit_hmac_key(settings)
+    return RedisRateLimiter(
+        client,
+        hmac_key=hmac_key,
+        fail_closed=settings.rate_limit_fail_closed,
+    )
 
 
 def get_auth_service(

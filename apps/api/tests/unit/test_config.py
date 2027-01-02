@@ -70,11 +70,13 @@ def test_settings_reject_debug_in_production() -> None:
 
 def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
     prod_key = "a" * 40
+    prod_hmac_key = "h" * 40
     settings = Settings(
         _env_file=None,
         APP_ENV="production",
         API_CORS_ORIGINS="https://app.example.com",
         JWT_SIGNING_KEY=prod_key,
+        AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
         AUTH_COOKIE_SECURE=True,
     )
     assert settings.docs_enabled is False
@@ -87,6 +89,7 @@ def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
             APP_ENV="production",
             API_CORS_ORIGINS="",
             JWT_SIGNING_KEY=prod_key,
+            AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
             AUTH_COOKIE_SECURE=True,
         )
 
@@ -95,6 +98,7 @@ def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
             _env_file=None,
             APP_ENV="production",
             API_CORS_ORIGINS="https://app.example.com",
+            AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
             AUTH_COOKIE_SECURE=True,
         )
 
@@ -104,6 +108,26 @@ def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
             APP_ENV="production",
             API_CORS_ORIGINS="https://app.example.com",
             JWT_SIGNING_KEY="change_me_" + "x" * 32,
+            AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
+            AUTH_COOKIE_SECURE=True,
+        )
+
+    with pytest.raises(ValidationError, match="AUTH_RATE_LIMIT_HMAC_KEY is required"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="https://app.example.com",
+            JWT_SIGNING_KEY=prod_key,
+            AUTH_COOKIE_SECURE=True,
+        )
+
+    with pytest.raises(ValidationError, match="placeholder value in production"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="https://app.example.com",
+            JWT_SIGNING_KEY=prod_key,
+            AUTH_RATE_LIMIT_HMAC_KEY="change_me_" + "h" * 32,
             AUTH_COOKIE_SECURE=True,
         )
 
@@ -113,6 +137,7 @@ def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
             APP_ENV="production",
             API_CORS_ORIGINS="https://app.example.com",
             JWT_SIGNING_KEY=prod_key,
+            AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
             AUTH_COOKIE_SECURE=False,
         )
 
@@ -122,6 +147,7 @@ def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
             APP_ENV="production",
             API_CORS_ORIGINS="http://app.example.com",
             JWT_SIGNING_KEY=prod_key,
+            AUTH_RATE_LIMIT_HMAC_KEY=prod_hmac_key,
             AUTH_COOKIE_SECURE=True,
         )
 

@@ -31,9 +31,16 @@ from autonomous_data_analyst.modules.identity.errors import (
     RateLimiterUnavailableError,
     RefreshTokenReplayError,
 )
-from autonomous_data_analyst.modules.identity.models import RefreshToken, User
+from autonomous_data_analyst.modules.identity.models import (
+    RefreshToken,
+    RefreshTokenFamily,
+    User,
+)
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
-from autonomous_data_analyst.modules.identity.rate_limit import RedisRateLimiter
+from autonomous_data_analyst.modules.identity.rate_limit import (
+    RedisRateLimiter,
+    hmac_identifier,
+)
 from autonomous_data_analyst.modules.identity.repository import (
     RefreshTokenRepository,
     UserRepository,
@@ -49,6 +56,7 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL")
 API_ROOT = Path(__file__).resolve().parents[2]
 TEST_JWT_KEY = "integration-test-jwt-signing-key-min-32-bytes!"
+TEST_HMAC_KEY = "integration-test-rate-limit-hmac-min-32-bytes!"
 TEST_ORIGIN = "http://localhost:3000"
 VALID_PASSWORD = "secure-unicode-пароль-passphrase-2027"
 
@@ -72,6 +80,7 @@ def _settings(**overrides: Any) -> Settings:
         "DATABASE_URL": TEST_DATABASE_URL,
         "REDIS_URL": TEST_REDIS_URL,
         "JWT_SIGNING_KEY": TEST_JWT_KEY,
+        "AUTH_RATE_LIMIT_HMAC_KEY": TEST_HMAC_KEY,
         "JWT_ACCESS_TTL_SECONDS": 600,
         "REFRESH_TOKEN_IDLE_TTL_SECONDS": 3600,
         "REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS": 7200,
@@ -92,10 +101,11 @@ def _run_alembic_auth_cycle(url: str) -> str:
     try:
         cfg = Config(str(API_ROOT / "alembic.ini"))
         command.upgrade(cfg, "head")
-        # Verify reversible downgrade to 0001 preserves outbox_events, then re-upgrade.
-        command.downgrade(cfg, "0001_create_outbox_events")
+        # Verify reversible downgrade to 0002 preserves users/refresh_tokens/outbox_events,
+        # then re-upgrade to 0003 (head).
+        command.downgrade(cfg, "0002_create_identity_auth_tables")
         command.upgrade(cfg, "head")
-        return "0002_create_identity_auth_tables"
+        return "0003_add_refresh_token_families"
     finally:
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -115,6 +125,7 @@ async def _clean_auth_state(mgr: DatabaseManager) -> None:
     assert TEST_REDIS_URL is not None
     async with mgr.engine.begin() as conn:
         await conn.execute(text("DELETE FROM public.refresh_tokens"))
+        await conn.execute(text("DELETE FROM public.refresh_token_families"))
         await conn.execute(text("DELETE FROM public.users"))
     async with Redis.from_url(TEST_REDIS_URL, decode_responses=True) as rc:
         keys = [k async for k in rc.scan_iter("ada:rl:auth:*")]
@@ -161,7 +172,7 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                 rev = await conn.run_sync(
                     lambda sync_conn: MigrationContext.configure(sync_conn).get_current_revision()
                 )
-                assert rev == "0002_create_identity_auth_tables"
+                assert rev == "0003_add_refresh_token_families"
                 tables = set(
                     (
                         await conn.execute(
@@ -171,7 +182,12 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                     .scalars()
                     .all()
                 )
-                assert {"outbox_events", "users", "refresh_tokens"}.issubset(tables)
+                assert {
+                    "outbox_events",
+                    "users",
+                    "refresh_token_families",
+                    "refresh_tokens",
+                }.issubset(tables)
 
             # PostgreSQL CHECK constraints enforced directly at DB level
             with pytest.raises(IntegrityError):
@@ -522,7 +538,9 @@ def test_concurrent_refresh_atomic_and_revokes_on_race(migrated_auth_db: str) ->
                 refresh_repo=RefreshTokenRepository(),
                 password_hasher=Argon2idPasswordHasher.from_settings(settings),
                 token_service=JWTService.from_settings(settings),
-                rate_limiter=RedisRateLimiter(None, fail_closed=False),
+                rate_limiter=RedisRateLimiter(
+                    None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
+                ),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(
@@ -682,8 +700,12 @@ def test_expiry_disable_deleted_user_rollback_and_rate_limiting(
                     async with Redis.from_url(TEST_REDIS_URL, decode_responses=True) as rc:
                         rl_keys = [k async for k in rc.scan_iter("ada:rl:*")]
                         assert rl_keys
-                        expected_hash = hashlib.sha256(b"rl_target@example.com").hexdigest()
-                        assert any(expected_hash in k for k in rl_keys)
+                        plain_sha = hashlib.sha256(b"rl_target@example.com").hexdigest()
+                        expected_hmac = hmac_identifier(
+                            TEST_HMAC_KEY.encode("utf-8"), "rl_target@example.com"
+                        )
+                        assert any(expected_hmac in k for k in rl_keys)
+                        assert all(plain_sha not in k for k in rl_keys)
                         assert all("rl_target" not in k for k in rl_keys)
 
                     # 4. Rollback safety: failed rotation leaves original token unconsumed
@@ -715,6 +737,7 @@ def test_expiry_disable_deleted_user_rollback_and_rate_limiting(
                         APP_ENV="production",
                         API_CORS_ORIGINS="https://app.example.com",
                         JWT_SIGNING_KEY="p" * 40,
+                        AUTH_RATE_LIMIT_HMAC_KEY="h" * 40,
                         AUTH_COOKIE_SECURE=True,
                         AUTH_COOKIE_SAMESITE="strict",
                     )
@@ -731,14 +754,18 @@ def test_expiry_disable_deleted_user_rollback_and_rate_limiting(
                     assert all("secure" in h and "samesite=strict" in h for h in hdrs)
 
                     # 6. Rate limiter fail-closed returns RateLimiterUnavailableError
-                    bad_rl = RedisRateLimiter(None, fail_closed=True)
+                    bad_rl = RedisRateLimiter(
+                        None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=True
+                    )
                     with pytest.raises(RateLimiterUnavailableError):
                         await bad_rl.check_and_increment(
                             bucket="auth:login:ip", identifier="1.2.3.4", limit=5, window_seconds=60
                         )
                     broken_client = AsyncMock()
                     broken_client.eval = AsyncMock(side_effect=OSError("redis down"))
-                    down_rl = RedisRateLimiter(broken_client, fail_closed=True)
+                    down_rl = RedisRateLimiter(
+                        broken_client, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=True
+                    )
                     with pytest.raises(RateLimiterUnavailableError):
                         await down_rl.check_and_increment(
                             bucket="auth:login:ip", identifier="1.2.3.4", limit=5, window_seconds=60
@@ -752,6 +779,505 @@ def test_expiry_disable_deleted_user_rollback_and_rate_limiting(
                             )
                         ).scalar_one()
                         assert u.auth_provider == "local"
+            finally:
+                await _clean_auth_state(mgr)
+
+    _run(scenario())
+
+
+async def _assert_family_invariants(mgr: DatabaseManager, family_id: UUID) -> tuple[bool, int]:
+    """Assert family-level PostgreSQL invariants; return ``(is_revoked, active_token_count)``."""
+    async with session_scope(mgr.session_factory) as s:
+        family = (
+            await s.execute(select(RefreshTokenFamily).where(RefreshTokenFamily.id == family_id))
+        ).scalar_one()
+        tokens = (
+            (await s.execute(select(RefreshToken).where(RefreshToken.family_id == family_id)))
+            .scalars()
+            .all()
+        )
+        active = [t for t in tokens if t.consumed_at is None and t.revoked_at is None]
+        if family.revoked_at is not None:
+            # No unrevoked token may survive after a family-level revocation commits.
+            unrevoked = [t for t in tokens if t.revoked_at is None]
+            assert unrevoked == [], f"Found unrevoked tokens in revoked family: {unrevoked}"
+            assert len(active) == 0
+            return True, 0
+        # Active family must have at most one live head (never duplicate active branches).
+        assert len(active) == 1, f"Expected exactly 1 active head, got {len(active)}"
+        return False, len(active)
+
+
+def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: str) -> None:
+    """Scenario A: Replay of consumed RT1 interleaved deterministically with rotation of RT2."""
+
+    async def scenario() -> None:
+        settings = _settings()
+        mgr = DatabaseManager.from_settings(settings)
+        await _clean_auth_state(mgr)
+        try:
+            hasher = Argon2idPasswordHasher.from_settings(settings)
+            jwt_svc = JWTService.from_settings(settings)
+            rl = RedisRateLimiter(None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False)
+            repo_a = RefreshTokenRepository()
+            repo_b = RefreshTokenRepository()
+
+            svc_setup = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=repo_a,
+                password_hasher=hasher,
+                token_service=jwt_svc,
+                rate_limiter=rl,
+            )
+            async with session_scope(mgr.session_factory) as s:
+                await svc_setup.register(
+                    s,
+                    raw_email="scena@example.com",
+                    raw_password=VALID_PASSWORD,
+                    locale="en",
+                    client_ip="127.0.0.1",
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt1_session = await svc_setup.login(
+                    s,
+                    raw_email="scena@example.com",
+                    raw_password=VALID_PASSWORD,
+                    client_ip="127.0.0.1",
+                )
+                unrelated_session = await svc_setup.login(
+                    s,
+                    raw_email="scena@example.com",
+                    raw_password=VALID_PASSWORD,
+                    client_ip="127.0.0.1",
+                )
+            # Rotate RT1 -> RT2
+            async with session_scope(mgr.session_factory) as s:
+                rt2_session = await svc_setup.refresh(
+                    s,
+                    raw_refresh_token=rt1_session.refresh_token,
+                    presented_csrf_token=rt1_session.csrf_token,
+                )
+
+            async with session_scope(mgr.session_factory) as s:
+                fid = await repo_a.get_family_id_by_hash(
+                    s, hash_token_sha256(rt1_session.refresh_token)
+                )
+                unrelated_fid = await repo_a.get_family_id_by_hash(
+                    s, hash_token_sha256(unrelated_session.refresh_token)
+                )
+                assert fid is not None and unrelated_fid is not None and fid != unrelated_fid
+
+            # Deterministic hook: TX A acquires family lock and pauses before revoking so TX B
+            # is guaranteed to block on `refresh_token_families FOR UPDATE`.
+            a_locked_family = asyncio.Event()
+            release_a = asyncio.Event()
+            orig_lock_a = repo_a.lock_family_for_update
+
+            async def paused_lock_a(session: Any, family_id: UUID) -> RefreshTokenFamily | None:
+                fam = await orig_lock_a(session, family_id)
+                a_locked_family.set()
+                await release_a.wait()
+                return fam
+
+            repo_a.lock_family_for_update = paused_lock_a  # type: ignore[method-assign]
+
+            svc_a = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=repo_a,
+                password_hasher=hasher,
+                token_service=jwt_svc,
+                rate_limiter=rl,
+            )
+            svc_b = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=repo_b,
+                password_hasher=hasher,
+                token_service=jwt_svc,
+                rate_limiter=rl,
+            )
+
+            async def run_tx_a_replay_rt1() -> str:
+                async with session_scope(mgr.session_factory) as s:
+                    with pytest.raises(RefreshTokenReplayError):
+                        await svc_a.refresh(
+                            s,
+                            raw_refresh_token=rt1_session.refresh_token,
+                            presented_csrf_token=rt1_session.csrf_token,
+                        )
+                    return "replay_revoked"
+
+            async def run_tx_b_rotate_rt2() -> str:
+                await a_locked_family.wait()
+                async with session_scope(mgr.session_factory) as s:
+                    with pytest.raises(RefreshTokenReplayError):
+                        await svc_b.refresh(
+                            s,
+                            raw_refresh_token=rt2_session.refresh_token,
+                            presented_csrf_token=rt2_session.csrf_token,
+                        )
+                    return "descendant_blocked"
+
+            task_a = asyncio.create_task(run_tx_a_replay_rt1())
+            task_b = asyncio.create_task(run_tx_b_rotate_rt2())
+            await a_locked_family.wait()
+            # Give TX B a brief moment to actually queue on PostgreSQL FOR UPDATE lock.
+            await asyncio.sleep(0.1)
+            assert not task_b.done(), "TX B bypassed family-level FOR UPDATE lock!"
+            release_a.set()
+
+            res_a, res_b = await asyncio.gather(task_a, task_b)
+            assert (res_a, res_b) == ("replay_revoked", "descendant_blocked")
+
+            revoked, active = await _assert_family_invariants(mgr, fid)
+            assert revoked is True and active == 0
+
+            # No descendant was created; unrelated family remains valid!
+            unrel_revoked, unrel_active = await _assert_family_invariants(mgr, unrelated_fid)
+            assert unrel_revoked is False and unrel_active == 1
+            async with session_scope(mgr.session_factory) as s:
+                ok_other = await svc_b.refresh(
+                    s,
+                    raw_refresh_token=unrelated_session.refresh_token,
+                    presented_csrf_token=unrelated_session.csrf_token,
+                )
+                assert ok_other.access_token
+        finally:
+            await _clean_auth_state(mgr)
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_scenario_b_descendant_commits_before_replay_revokes_all(migrated_auth_db: str) -> None:
+    """Scenario B: RT1->RT2->RT3 committed; replay of RT1 revokes RT1, RT2, and RT3."""
+
+    async def scenario() -> None:
+        settings = _settings()
+        mgr = DatabaseManager.from_settings(settings)
+        await _clean_auth_state(mgr)
+        try:
+            svc = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=RefreshTokenRepository(),
+                password_hasher=Argon2idPasswordHasher.from_settings(settings),
+                token_service=JWTService.from_settings(settings),
+                rate_limiter=RedisRateLimiter(
+                    None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
+                ),
+            )
+            async with session_scope(mgr.session_factory) as s:
+                await svc.register(
+                    s,
+                    raw_email="scenb@example.com",
+                    raw_password=VALID_PASSWORD,
+                    locale="en",
+                    client_ip="127.0.0.1",
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt1 = await svc.login(
+                    s,
+                    raw_email="scenb@example.com",
+                    raw_password=VALID_PASSWORD,
+                    client_ip="127.0.0.1",
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt2 = await svc.refresh(
+                    s, raw_refresh_token=rt1.refresh_token, presented_csrf_token=rt1.csrf_token
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt3 = await svc.refresh(
+                    s, raw_refresh_token=rt2.refresh_token, presented_csrf_token=rt2.csrf_token
+                )
+                fid = await RefreshTokenRepository().get_family_id_by_hash(
+                    s, hash_token_sha256(rt3.refresh_token)
+                )
+                assert fid is not None
+
+            # Replay RT1 after RT3 is already committed
+            async with session_scope(mgr.session_factory) as s:
+                with pytest.raises(RefreshTokenReplayError):
+                    await svc.refresh(
+                        s, raw_refresh_token=rt1.refresh_token, presented_csrf_token=rt1.csrf_token
+                    )
+
+            revoked, active = await _assert_family_invariants(mgr, fid)
+            assert revoked is True and active == 0
+
+            # Every token in the family (RT2, RT3) is now unusable
+            for stale in (rt2, rt3):
+                async with session_scope(mgr.session_factory) as s:
+                    with pytest.raises(RefreshTokenReplayError):
+                        await svc.refresh(
+                            s,
+                            raw_refresh_token=stale.refresh_token,
+                            presented_csrf_token=stale.csrf_token,
+                        )
+        finally:
+            await _clean_auth_state(mgr)
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_scenario_c_logout_vs_concurrent_descendant_refresh(migrated_auth_db: str) -> None:
+    """Scenario C: Logout serialized against concurrent RT2 rotation leaves zero live tokens."""
+
+    async def scenario() -> None:
+        settings = _settings()
+        mgr = DatabaseManager.from_settings(settings)
+        await _clean_auth_state(mgr)
+        try:
+            hasher = Argon2idPasswordHasher.from_settings(settings)
+            jwt_svc = JWTService.from_settings(settings)
+            rl = RedisRateLimiter(None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False)
+            repo_lo = RefreshTokenRepository()
+            repo_rf = RefreshTokenRepository()
+
+            svc_lo = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=repo_lo,
+                password_hasher=hasher,
+                token_service=jwt_svc,
+                rate_limiter=rl,
+            )
+            svc_rf = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=repo_rf,
+                password_hasher=hasher,
+                token_service=jwt_svc,
+                rate_limiter=rl,
+            )
+            async with session_scope(mgr.session_factory) as s:
+                await svc_lo.register(
+                    s,
+                    raw_email="scenc@example.com",
+                    raw_password=VALID_PASSWORD,
+                    locale="en",
+                    client_ip="127.0.0.1",
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt1 = await svc_lo.login(
+                    s,
+                    raw_email="scenc@example.com",
+                    raw_password=VALID_PASSWORD,
+                    client_ip="127.0.0.1",
+                )
+            async with session_scope(mgr.session_factory) as s:
+                rt2 = await svc_lo.refresh(
+                    s, raw_refresh_token=rt1.refresh_token, presented_csrf_token=rt1.csrf_token
+                )
+                fid = await repo_lo.get_family_id_by_hash(s, hash_token_sha256(rt2.refresh_token))
+                assert fid is not None
+
+            # Interleave: TX refresh (RT2 -> RT3) acquires family lock first, then logout waits.
+            rf_locked = asyncio.Event()
+            release_rf = asyncio.Event()
+            orig_lock_rf = repo_rf.lock_family_for_update
+
+            async def paused_lock_rf(session: Any, family_id: UUID) -> RefreshTokenFamily | None:
+                fam = await orig_lock_rf(session, family_id)
+                rf_locked.set()
+                await release_rf.wait()
+                return fam
+
+            repo_rf.lock_family_for_update = paused_lock_rf  # type: ignore[method-assign]
+
+            async def do_refresh() -> Any:
+                async with session_scope(mgr.session_factory) as s:
+                    return await svc_rf.refresh(
+                        s, raw_refresh_token=rt2.refresh_token, presented_csrf_token=rt2.csrf_token
+                    )
+
+            async def do_logout() -> bool:
+                await rf_locked.wait()
+                async with session_scope(mgr.session_factory) as s:
+                    return await svc_lo.logout(
+                        s,
+                        raw_refresh_token=rt2.refresh_token,
+                        presented_csrf_token=rt2.csrf_token,
+                    )
+
+            t_rf = asyncio.create_task(do_refresh())
+            t_lo = asyncio.create_task(do_logout())
+            await rf_locked.wait()
+            await asyncio.sleep(0.1)
+            assert not t_lo.done(), "Logout bypassed family-level FOR UPDATE lock!"
+            release_rf.set()
+
+            rt3, _ = await asyncio.gather(t_rf, t_lo)
+            # Even though RT3 was just created by do_refresh(), logout revoked the whole family!
+            revoked, active = await _assert_family_invariants(mgr, fid)
+            assert revoked is True and active == 0
+
+            async with session_scope(mgr.session_factory) as s:
+                with pytest.raises(RefreshTokenReplayError):
+                    await svc_rf.refresh(
+                        s,
+                        raw_refresh_token=rt3.refresh_token,
+                        presented_csrf_token=rt3.csrf_token,
+                    )
+        finally:
+            await _clean_auth_state(mgr)
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_scenario_d_mixed_family_stress_invariants(migrated_auth_db: str) -> None:
+    """Scenario D: Repeated mixed refresh/replay/logout rounds preserve family invariants."""
+
+    async def scenario() -> None:
+        settings = _settings()
+        mgr = DatabaseManager.from_settings(settings)
+        await _clean_auth_state(mgr)
+        try:
+            svc = AuthService(
+                settings=settings,
+                user_repo=UserRepository(),
+                refresh_repo=RefreshTokenRepository(),
+                password_hasher=Argon2idPasswordHasher.from_settings(settings),
+                token_service=JWTService.from_settings(settings),
+                rate_limiter=RedisRateLimiter(
+                    None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
+                ),
+            )
+            async with session_scope(mgr.session_factory) as s:
+                await svc.register(
+                    s,
+                    raw_email="stress@example.com",
+                    raw_password=VALID_PASSWORD,
+                    locale="en",
+                    client_ip="127.0.0.1",
+                )
+
+            for round_idx in range(10):
+                async with session_scope(mgr.session_factory) as s:
+                    cur = await svc.login(
+                        s,
+                        raw_email="stress@example.com",
+                        raw_password=VALID_PASSWORD,
+                        client_ip="127.0.0.1",
+                    )
+                    fid = await RefreshTokenRepository().get_family_id_by_hash(
+                        s, hash_token_sha256(cur.refresh_token)
+                    )
+                    assert fid is not None
+
+                history = [cur]
+                for _ in range(3):
+                    async with session_scope(mgr.session_factory) as s:
+                        cur = await svc.refresh(
+                            s,
+                            raw_refresh_token=cur.refresh_token,
+                            presented_csrf_token=cur.csrf_token,
+                        )
+                    history.append(cur)
+                    revoked, active = await _assert_family_invariants(mgr, fid)
+                    assert revoked is False and active == 1
+
+                if round_idx % 2 == 0:
+                    # Replay an ancestor token concurrently with current refresh
+                    ancestor = history[0]
+
+                    async def _replay(tok: Any = ancestor) -> str:
+                        async with session_scope(mgr.session_factory) as s:
+                            try:
+                                await svc.refresh(
+                                    s,
+                                    raw_refresh_token=tok.refresh_token,
+                                    presented_csrf_token=tok.csrf_token,
+                                )
+                                return "ok"
+                            except RefreshTokenReplayError:
+                                return "replay"
+
+                    async def _rotate(tok: Any = cur) -> str:
+                        async with session_scope(mgr.session_factory) as s:
+                            try:
+                                await svc.refresh(
+                                    s,
+                                    raw_refresh_token=tok.refresh_token,
+                                    presented_csrf_token=tok.csrf_token,
+                                )
+                                return "ok"
+                            except RefreshTokenReplayError:
+                                return "replay"
+
+                    outcomes = await asyncio.gather(_replay(), _rotate())
+                    assert "replay" in outcomes
+                else:
+                    async with session_scope(mgr.session_factory) as s:
+                        await svc.logout(
+                            s,
+                            raw_refresh_token=cur.refresh_token,
+                            presented_csrf_token=cur.csrf_token,
+                        )
+
+                revoked, active = await _assert_family_invariants(mgr, fid)
+                assert revoked is True and active == 0
+        finally:
+            await _clean_auth_state(mgr)
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_same_origin_production_csrf_topology(migrated_auth_db: str) -> None:
+    """Verify approved Option A reverse-proxy same-origin cookie & CSRF contract."""
+    prod_origin = "https://app.example.com"
+
+    async def scenario() -> None:
+        settings = _settings(
+            APP_ENV=AppEnv.PRODUCTION,
+            API_CORS_ORIGINS=prod_origin,
+            AUTH_COOKIE_SECURE=True,
+            AUTH_COOKIE_SAMESITE="lax",
+            JWT_SIGNING_KEY="p" * 40,
+            AUTH_RATE_LIMIT_HMAC_KEY="h" * 40,
+        )
+        app = create_app(settings)
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            await _clean_auth_state(mgr)
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url=prod_origin) as client:
+                    _, rt, csrf = await _register_and_login(client, "prod@example.com")
+                    # Cross-subdomain Origin MUST be rejected under same-origin host-only contract
+                    evil_sub = await _post_with_cookies(
+                        client,
+                        "/api/v1/auth/refresh",
+                        cookies={"ada_refresh_token": rt, "ada_csrf_token": csrf},
+                        headers={
+                            "Origin": "https://other.example.com",
+                            "X-CSRF-Token": csrf,
+                        },
+                    )
+                    assert evil_sub.status_code == 403
+
+                    # Same-origin reverse-proxy request with matching CSRF succeeds
+                    ok = await _post_with_cookies(
+                        client,
+                        "/api/v1/auth/refresh",
+                        cookies={"ada_refresh_token": rt, "ada_csrf_token": csrf},
+                        headers={"Origin": prod_origin, "X-CSRF-Token": csrf},
+                    )
+                    assert ok.status_code == 200
+                    set_cookies = [c.lower() for c in ok.headers.get_list("set-cookie")]
+                    assert len(set_cookies) == 2
+                    for hdr in set_cookies:
+                        assert "secure" in hdr
+                        assert "samesite=lax" in hdr
+                        assert "path=/api/v1/auth" in hdr
+                        assert "domain=" not in hdr
+                    assert any("ada_refresh_token=" in h and "httponly" in h for h in set_cookies)
+                    assert any("ada_csrf_token=" in h and "httponly" not in h for h in set_cookies)
             finally:
                 await _clean_auth_state(mgr)
 
