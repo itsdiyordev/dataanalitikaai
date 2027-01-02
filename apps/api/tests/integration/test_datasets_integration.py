@@ -206,7 +206,7 @@ def test_migration_0007_upgrade_downgrade_reupgrade_preserves_phase1(
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0008_create_upload_idempotency"
+                    assert rev == "0009_harden_upload_idempotency"
                     ws_cnt = (
                         await conn.execute(
                             text("SELECT count(*) FROM public.workspaces WHERE id = :ws"),

@@ -109,7 +109,7 @@ def _run_alembic_auth_cycle(url: str) -> str:
         # then re-upgrade to 0008 (head).
         command.downgrade(cfg, "0002_create_identity_auth_tables")
         command.upgrade(cfg, "head")
-        return "0008_create_upload_idempotency"
+        return "0009_harden_upload_idempotency"
     finally:
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -178,7 +178,7 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                 rev = await conn.run_sync(
                     lambda sync_conn: MigrationContext.configure(sync_conn).get_current_revision()
                 )
-                assert rev == "0008_create_upload_idempotency"
+                assert rev == "0009_harden_upload_idempotency"
                 tables = set(
                     (
                         await conn.execute(

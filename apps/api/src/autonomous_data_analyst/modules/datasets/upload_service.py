@@ -1,16 +1,29 @@
-"""Streaming upload orchestration, idempotency, and compensating cleanup (TASK 2.2).
+"""Streaming upload orchestration, two-stage idempotency, and crash recovery (TASK 2.2).
 
-Concurrency & memory guarantees:
+Guarantees:
 - Streams uploaded bytes via a bounded ``queue.Queue(maxsize=4)`` directly into
   ``StorageBackend.put_object()`` running in a worker thread (``asyncio.to_thread``).
-  Peak in-process upload buffer stays bounded at ~4 × ``storage_chunk_size_bytes``
-  regardless of total file size.
-- Content validation runs inline inside the producer/iterator BEFORE EOF returns,
-  so invalid, empty, truncated, or oversized files NEVER trigger ``os.link()``
-  atomic publication in ``LocalFilesystemStorageBackend``.
-- No PostgreSQL transaction is held open while streaming the uploaded file body.
-- Compensating deletion removes published objects whenever DB registration fails
-  or an idempotent replay/conflict is detected, logging safe structured events.
+  Peak in-process upload buffer stays bounded at ~4 × ``storage_chunk_size_bytes``.
+- Content validation runs inline BEFORE EOF returns, so invalid, empty, truncated,
+  or oversized files NEVER trigger ``os.link()`` atomic publication.
+- Real durable two-stage idempotency (when ``Idempotency-Key`` is supplied):
+  1. Stage-1 short TX commits ``status='in_progress'`` with
+     ``pre_stream_fingerprint`` and fencing ``reservation_token`` BEFORE streaming.
+  2. Pre-publication short TX commits ``pending_object_key`` BEFORE
+     ``StorageBackend.put_object()`` runs (no untracked object even on hard kill).
+  3. Zero PostgreSQL transaction is held open while streaming bytes.
+  4. Stage-2 short TX records ``expected_sha256``, ``expected_size_bytes``, and
+     final ``request_fingerprint``.
+  5. Registration short TX creates ``Dataset``/``DatasetVersion`` and marks
+     ``status='completed'``.
+- Ambiguous commit protection:
+  PostgreSQL and local filesystem storage are NOT atomic. On any exception raised
+  by ``await tx.commit()``, the service NEVER blindly deletes the published object.
+  It verifies commit state in a fresh DB session:
+  - Confirmed committed -> preserve object, finalize idempotency if needed, return.
+  - Proven not committed -> compensate-delete object (keeping reference if delete fails).
+  - Unknown (verification query fails) -> preserve object, log reconciliation event,
+    and raise ``UploadCommitUncertainError`` (HTTP 503).
 """
 
 from __future__ import annotations
@@ -23,9 +36,9 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from autonomous_data_analyst.bootstrap.config import Settings
 from autonomous_data_analyst.bootstrap.logging import get_trace_id
@@ -36,6 +49,7 @@ from autonomous_data_analyst.modules.datasets.errors import (
     EmptyUploadFileError,
     IdempotencyConflictError,
     InvalidDatasetStateTransitionError,
+    UploadCommitUncertainError,
     UploadConcurrencyLimitError,
     UploadInProgressError,
     UploadInterruptedError,
@@ -47,6 +61,8 @@ from autonomous_data_analyst.modules.datasets.idempotency import (
     UploadIdempotencyKey,
     UploadIdempotencyRepository,
 )
+from autonomous_data_analyst.modules.datasets.models import DatasetVersion
+from autonomous_data_analyst.modules.datasets.repository import DatasetRepository
 from autonomous_data_analyst.modules.datasets.schemas import (
     DatasetCreateInput,
     DatasetVersionCreateInput,
@@ -55,6 +71,7 @@ from autonomous_data_analyst.modules.datasets.service import DatasetRegistryServ
 from autonomous_data_analyst.modules.datasets.upload_schemas import UploadResponse
 from autonomous_data_analyst.modules.datasets.upload_validation import (
     CSV_PREFIX_INSPECT_BYTES,
+    compute_pre_stream_fingerprint,
     compute_upload_request_fingerprint,
     safe_filename_for_log,
     sanitize_and_classify_filename,
@@ -128,13 +145,13 @@ async def _stream_and_store_file(
     *,
     chunks: AsyncIterator[bytes],
     storage: StorageBackend,
+    object_key: StorageObjectKey,
     expected_format: DatasetFileFormat,
     declared_mime: str,
     max_bytes: int,
     chunk_size: int,
 ) -> StorageObjectMetadata:
     """Stream chunks through bounded validation directly into ``StorageBackend.put_object``."""
-    object_key = StorageObjectKey.generate()
     q: queue.Queue[object] = queue.Queue(maxsize=_QUEUE_DEPTH)
     total_bytes = 0
     prefix_buf = bytearray()
@@ -185,7 +202,6 @@ async def _stream_and_store_file(
 
     async def _abort_and_drain(err: BaseException) -> None:
         abort_holder.append(err)
-        # Clear any queued bytes so the producer can push the abort marker without deadlock.
         while True:
             try:
                 q.get_nowait()
@@ -199,7 +215,6 @@ async def _stream_and_store_file(
         async for chunk in chunks:
             if not chunk:
                 continue
-            # Split oversized upstream chunks to respect our bounded memory guarantee.
             offset = 0
             while offset < len(chunk):
                 piece = chunk[offset : offset + chunk_size]
@@ -228,8 +243,7 @@ async def _stream_and_store_file(
 
         if not storage_task.done():
             await asyncio.to_thread(_put_queue_blocking, q, _SENTINEL)
-        metadata = await storage_task
-        return metadata
+        return await storage_task
     except _StreamAbortError as exc:
         if isinstance(exc.cause, DatasetError):
             raise exc.cause from None
@@ -274,8 +288,60 @@ async def _stream_and_store_file(
         raise UploadInterruptedError() from None
 
 
+async def _stream_and_hash_for_replay(
+    *,
+    chunks: AsyncIterator[bytes],
+    expected_format: DatasetFileFormat,
+    max_bytes: int,
+    chunk_size: int,
+) -> tuple[int, str]:
+    """Validate and SHA-256 hash uploaded bytes WITHOUT writing a duplicate object."""
+    import hashlib
+
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    prefix_buf = bytearray()
+    tail_buf = bytearray()
+    prefix_checked = False
+
+    async for chunk in chunks:
+        if not chunk:
+            continue
+        offset = 0
+        while offset < len(chunk):
+            piece = chunk[offset : offset + chunk_size]
+            offset += len(piece)
+            total_bytes += len(piece)
+            if total_bytes > max_bytes:
+                raise UploadTooLargeError()
+            hasher.update(piece)
+            if len(prefix_buf) < CSV_PREFIX_INSPECT_BYTES:
+                need = CSV_PREFIX_INSPECT_BYTES - len(prefix_buf)
+                prefix_buf.extend(piece[:need])
+            if expected_format is DatasetFileFormat.PARQUET:
+                if not prefix_checked and len(prefix_buf) >= 4:
+                    validate_parquet_prefix(bytes(prefix_buf))
+                    prefix_checked = True
+                tail_buf.extend(piece)
+                if len(tail_buf) > 8:
+                    del tail_buf[:-8]
+            elif not prefix_checked and len(prefix_buf) >= CSV_PREFIX_INSPECT_BYTES:
+                validate_csv_prefix(bytes(prefix_buf))
+                prefix_checked = True
+
+    if total_bytes == 0:
+        raise EmptyUploadFileError()
+    if expected_format is DatasetFileFormat.PARQUET:
+        validate_parquet_eof(
+            prefix=bytes(prefix_buf), tail=bytes(tail_buf), total_bytes=total_bytes
+        )
+    elif not prefix_checked:
+        validate_csv_prefix(bytes(prefix_buf))
+    return total_bytes, hasher.hexdigest()
+
+
 class DatasetUploadService:
-    """Coordinates secure streaming upload, storage publication, idempotency, and DB commit."""
+    """Coordinates secure streaming upload, two-stage idempotency, and safe recovery."""
 
     def __init__(
         self,
@@ -283,14 +349,18 @@ class DatasetUploadService:
         settings: Settings,
         storage: StorageBackend,
         dataset_service: DatasetRegistryService,
+        dataset_repo: DatasetRepository,
         idempotency_repo: UploadIdempotencyRepository,
+        session_factory: async_sessionmaker[AsyncSession],
         rate_limiter: RedisRateLimiter,
         concurrency_guard: WorkspaceUploadConcurrencyGuard,
     ) -> None:
         self._settings = settings
         self._storage = storage
         self._datasets = dataset_service
+        self._dataset_repo = dataset_repo
         self._idempotency = idempotency_repo
+        self._session_factory = session_factory
         self._rate_limiter = rate_limiter
         self._concurrency = concurrency_guard
 
@@ -319,8 +389,8 @@ class DatasetUploadService:
         workspace_id: UUID,
         user_id: UUID,
         reason: str,
-    ) -> None:
-        """Best-effort deletion of a newly published object after DB/idempotency rejection."""
+    ) -> bool:
+        """Best-effort deletion of an uncommitted object; returns True iff absent/deleted."""
         logger.info(
             "Starting compensating storage delete for upload",
             extra={
@@ -334,9 +404,10 @@ class DatasetUploadService:
         )
         try:
             await asyncio.to_thread(self._storage.delete_object, object_key)
+            return True
         except Exception as exc:
             logger.error(
-                "Compensating storage delete failed; manual reconciliation required",
+                "Compensating storage delete failed; reconciliation required",
                 extra={
                     "event": "upload_compensation_failed",
                     "workspace_id": str(workspace_id),
@@ -347,6 +418,7 @@ class DatasetUploadService:
                     "trace_id": get_trace_id(),
                 },
             )
+            return False
 
     def _to_response(
         self,
@@ -373,87 +445,504 @@ class DatasetUploadService:
             created_at=created_at,
         )
 
-    async def _acquire_idempotency_or_replay(
+    def _version_to_response(self, version: DatasetVersion) -> UploadResponse:
+        return self._to_response(
+            dataset_id=version.dataset_id,
+            version_id=version.id,
+            version_number=version.version_number,
+            original_filename=version.original_filename,
+            file_format=version.file_format,
+            file_size_bytes=int(version.file_size_bytes or 0),
+            sha256=version.sha256 or "",
+            status=version.status,
+            created_at=version.created_at,
+        )
+
+    async def _find_committed_version_by_key(
         self,
         session: AsyncSession,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+    ) -> DatasetVersion | None:
+        version = await self._dataset_repo.get_version_by_raw_storage_key(
+            session,
+            workspace_id=workspace_id,
+            raw_storage_key=object_key,
+        )
+        if version is None:
+            return None
+        dataset = await self._dataset_repo.get_dataset(
+            session,
+            workspace_id=workspace_id,
+            dataset_id=version.dataset_id,
+        )
+        if dataset is None:
+            return None
+        return version
+
+    async def _mark_reservation_outcome_fenced(
+        self,
+        *,
+        reservation_id: UUID,
+        reservation_token: UUID,
+        workspace_id: UUID,
+        status: str,
+        error_code: str,
+        clear_pending_object_key: bool,
+    ) -> None:
+        """Persist failure/reconciliation state only if this attempt still owns the fence."""
+        now = datetime.now(UTC)
+        try:
+            async with self._session_factory() as session:
+                rec = await self._idempotency.get_by_id_for_update(
+                    session,
+                    reservation_id=reservation_id,
+                    workspace_id=workspace_id,
+                )
+                if rec is None or rec.reservation_token != reservation_token:
+                    await session.rollback()
+                    return
+                if rec.status == "completed":
+                    await session.rollback()
+                    return
+                if status == "reconciliation_required":
+                    await self._idempotency.mark_reconciliation_required(
+                        session,
+                        rec,
+                        error_code=error_code,
+                        now=now,
+                    )
+                else:
+                    await self._idempotency.mark_failed(
+                        session,
+                        rec,
+                        error_code=error_code,
+                        clear_pending_object_key=clear_pending_object_key,
+                        now=now,
+                    )
+                await session.commit()
+        except Exception as exc:
+            logger.error(
+                "Failed to update idempotency reservation outcome",
+                extra={
+                    "event": "upload_idempotency_update_failed",
+                    "reservation_id": str(reservation_id),
+                    "workspace_id": str(workspace_id),
+                    "error_type": type(exc).__name__,
+                    "trace_id": get_trace_id(),
+                },
+            )
+
+    async def reconcile_reservation(
+        self,
+        *,
+        workspace_id: UUID,
+        user_id: UUID,
+        idempotency_key: str,
+    ) -> tuple[str, UploadResponse | None]:
+        """Reconcile a pending/failed/expired idempotency reservation safely.
+
+        Never deletes a storage object referenced by a committed ``DatasetVersion``.
+        Returns one of: ``("committed", UploadResponse)``, ``("deleted", None)``,
+        ``("clean", None)``, ``("delete_failed", None)``, or ``("missing", None)``.
+        """
+        async with self._session_factory() as session:
+            rec = await self._idempotency.get_for_update(
+                session,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+            )
+            if rec is None:
+                await session.rollback()
+                return "missing", None
+
+            if rec.status == "completed" and rec.response_payload is not None:
+                resp = UploadResponse.model_validate(rec.response_payload)
+                await session.commit()
+                return "committed", resp
+
+            pending_key = rec.pending_object_key
+            if not pending_key:
+                await session.commit()
+                return "clean", None
+
+            committed = await self._find_committed_version_by_key(
+                session,
+                workspace_id=workspace_id,
+                object_key=pending_key,
+            )
+            if committed is not None:
+                resp = self._version_to_response(committed)
+                await self._idempotency.mark_completed(
+                    session,
+                    rec,
+                    dataset_id=committed.dataset_id,
+                    version_id=committed.id,
+                    response_payload=resp.model_dump(mode="json"),
+                    now=datetime.now(UTC),
+                )
+                await session.commit()
+                return "committed", resp
+
+            # No committed DatasetVersion references pending_key: safe to delete orphan.
+            deleted = await self._compensate_delete(
+                object_key=StorageObjectKey.parse(pending_key),
+                workspace_id=workspace_id,
+                user_id=user_id,
+                reason="idempotency_recovery_orphan",
+            )
+            now = datetime.now(UTC)
+            if deleted:
+                await self._idempotency.mark_failed(
+                    session,
+                    rec,
+                    error_code="RECOVERED_ORPHAN_DELETED",
+                    clear_pending_object_key=True,
+                    now=now,
+                )
+                await session.commit()
+                return "deleted", None
+
+            await self._idempotency.mark_reconciliation_required(
+                session,
+                rec,
+                error_code="COMPENSATION_DELETE_FAILED",
+                now=now,
+            )
+            await session.commit()
+            return "delete_failed", None
+
+    async def _acquire_stage1_reservation(
+        self,
         *,
         workspace_id: UUID,
         user_id: UUID,
         idempotency_key: str,
         operation_type: str,
         target_dataset_id: UUID | None,
-        fingerprint: str,
-        now: datetime,
-    ) -> tuple[UploadIdempotencyKey | None, UploadResponse | None]:
+        pre_stream_fingerprint: str,
+    ) -> tuple[UUID | None, UUID | None, UploadResponse | None, str | None, bool]:
+        """Execute Stage-1 durable reservation in its own committed short transaction.
+
+        Returns ``(reservation_id, reservation_token, replay_response,
+        stored_final_fingerprint, check_legacy_replay)``.
+        """
+        now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=self._settings.upload_idempotency_stale_seconds)
-        reserved = await self._idempotency.try_reserve(
-            session,
-            workspace_id=workspace_id,
-            user_id=user_id,
-            idempotency_key=idempotency_key,
-            operation_type=operation_type,
-            target_dataset_id=target_dataset_id,
-            request_fingerprint=fingerprint,
-            now=now,
-            expires_at=expires_at,
-        )
-        if reserved is not None:
-            return reserved, None
+        token = uuid4()
 
-        existing = await self._idempotency.get_for_update(
-            session,
-            workspace_id=workspace_id,
-            user_id=user_id,
-            idempotency_key=idempotency_key,
-        )
-        if existing is None:
-            raise UploadInProgressError()
+        async with self._session_factory() as session:
+            inserted = await self._idempotency.try_reserve_stage1(
+                session,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+                operation_type=operation_type,
+                target_dataset_id=target_dataset_id,
+                pre_stream_fingerprint=pre_stream_fingerprint,
+                reservation_token=token,
+                now=now,
+                expires_at=expires_at,
+            )
+            if inserted is not None:
+                res_id = inserted.id
+                await session.commit()
+                return res_id, token, None, None, False
 
-        if existing.status == "completed":
-            if existing.request_fingerprint != fingerprint:
-                logger.warning(
-                    "Idempotency key reused with conflicting payload",
-                    extra={
-                        "event": "upload_idempotency_conflict",
-                        "workspace_id": str(workspace_id),
-                        "user_id": str(user_id),
-                        "trace_id": get_trace_id(),
-                    },
+            existing = await self._idempotency.get_for_update(
+                session,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+            )
+            if existing is None:
+                await session.rollback()
+                raise UploadInProgressError()
+
+            if existing.status == "completed":
+                # Verify Stage-1 fingerprint immediately when present (rows from 0009+).
+                if (
+                    existing.pre_stream_fingerprint is not None
+                    and existing.pre_stream_fingerprint != pre_stream_fingerprint
+                ):
+                    await session.rollback()
+                    raise IdempotencyConflictError()
+                assert existing.response_payload is not None
+                replay = UploadResponse.model_validate(existing.response_payload)
+                final_fp = existing.request_fingerprint
+                is_legacy = existing.pre_stream_fingerprint is None
+                await session.commit()
+                return None, None, replay, final_fp, is_legacy
+
+            if existing.status == "in_progress" and existing.expires_at > now:
+                if (
+                    existing.pre_stream_fingerprint is not None
+                    and existing.pre_stream_fingerprint != pre_stream_fingerprint
+                ):
+                    await session.rollback()
+                    raise IdempotencyConflictError()
+                await session.rollback()
+                raise UploadInProgressError()
+
+            # Check for a committed DatasetVersion referencing pending_object_key BEFORE
+            # reclaiming an expired, failed, or reconciliation_required reservation.
+            pending_key = existing.pending_object_key
+            if pending_key:
+                committed = await self._find_committed_version_by_key(
+                    session,
+                    workspace_id=workspace_id,
+                    object_key=pending_key,
                 )
-                raise IdempotencyConflictError()
-            assert existing.response_payload is not None
-            logger.info(
-                "Returning replayed upload result for completed idempotency key",
+                if committed is not None:
+                    resp = self._version_to_response(committed)
+                    await self._idempotency.mark_completed(
+                        session,
+                        existing,
+                        dataset_id=committed.dataset_id,
+                        version_id=committed.id,
+                        response_payload=resp.model_dump(mode="json"),
+                        now=now,
+                    )
+                    if (
+                        existing.pre_stream_fingerprint is not None
+                        and existing.pre_stream_fingerprint != pre_stream_fingerprint
+                    ):
+                        await session.commit()
+                        raise IdempotencyConflictError()
+                    final_fp = existing.request_fingerprint
+                    await session.commit()
+                    return None, None, resp, final_fp, existing.pre_stream_fingerprint is None
+
+                deleted = await self._compensate_delete(
+                    object_key=StorageObjectKey.parse(pending_key),
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    reason="stale_reservation_orphan_cleanup",
+                )
+                if not deleted:
+                    await self._idempotency.mark_reconciliation_required(
+                        session,
+                        existing,
+                        error_code="COMPENSATION_DELETE_FAILED",
+                        now=now,
+                    )
+                    await session.commit()
+                    raise UploadCommitUncertainError()
+
+            reclaimed = await self._idempotency.reset_for_retry(
+                session,
+                existing,
+                operation_type=operation_type,
+                target_dataset_id=target_dataset_id,
+                pre_stream_fingerprint=pre_stream_fingerprint,
+                reservation_token=token,
+                now=now,
+                expires_at=expires_at,
+            )
+            res_id = reclaimed.id
+            await session.commit()
+            return res_id, token, None, None, False
+
+    async def _persist_pending_object_key(
+        self,
+        *,
+        reservation_id: UUID,
+        reservation_token: UUID,
+        workspace_id: UUID,
+        object_key: StorageObjectKey,
+    ) -> None:
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(seconds=self._settings.upload_idempotency_stale_seconds)
+        async with self._session_factory() as session:
+            rec = await self._idempotency.get_by_id_for_update(
+                session,
+                reservation_id=reservation_id,
+                workspace_id=workspace_id,
+            )
+            if rec is None or rec.reservation_token != reservation_token:
+                await session.rollback()
+                raise UploadInProgressError()
+            if rec.status != "in_progress":
+                await session.rollback()
+                raise UploadInProgressError()
+            await self._idempotency.record_pending_object_key(
+                session,
+                rec,
+                pending_object_key=object_key.value,
+                now=now,
+                expires_at=expires_at,
+            )
+            await session.commit()
+
+    async def _persist_stage2_metadata(
+        self,
+        *,
+        reservation_id: UUID,
+        reservation_token: UUID,
+        workspace_id: UUID,
+        final_fingerprint: str,
+        stored_meta: StorageObjectMetadata,
+    ) -> None:
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(seconds=self._settings.upload_idempotency_stale_seconds)
+        async with self._session_factory() as session:
+            rec = await self._idempotency.get_by_id_for_update(
+                session,
+                reservation_id=reservation_id,
+                workspace_id=workspace_id,
+            )
+            if rec is None or rec.reservation_token != reservation_token:
+                await session.rollback()
+                raise UploadInProgressError()
+            if rec.status != "in_progress":
+                await session.rollback()
+                raise UploadInProgressError()
+            await self._idempotency.record_stage2_metadata(
+                session,
+                rec,
+                request_fingerprint=final_fingerprint,
+                expected_sha256=stored_meta.sha256,
+                expected_size_bytes=stored_meta.size_bytes,
+                now=now,
+                expires_at=expires_at,
+            )
+            await session.commit()
+
+    async def _verify_commit_outcome_after_exception(
+        self,
+        *,
+        workspace_id: UUID,
+        user_id: UUID,
+        stored_meta: StorageObjectMetadata,
+        reservation_id: UUID | None,
+        reservation_token: UUID | None,
+        final_fingerprint: str,
+        original_exc: BaseException,
+    ) -> UploadOutcome:
+        """Verify uncertain DB commit using a fresh independent session.
+
+        NEVER deletes ``stored_meta.key`` unless the fresh session positively proves
+        that no committed ``DatasetVersion`` references it.
+        """
+        trace_id = get_trace_id()
+        try:
+            async with self._session_factory() as verify_session:
+                committed = await self._find_committed_version_by_key(
+                    verify_session,
+                    workspace_id=workspace_id,
+                    object_key=stored_meta.key.value,
+                )
+                if committed is not None:
+                    matches_integrity = (
+                        committed.sha256 == stored_meta.sha256
+                        and committed.file_size_bytes == stored_meta.size_bytes
+                    )
+                    if not matches_integrity:
+                        logger.error(
+                            "Committed version integrity differs from uploaded object metadata",
+                            extra={
+                                "event": "upload_commit_integrity_mismatch",
+                                "workspace_id": str(workspace_id),
+                                "object_key": stored_meta.key.value,
+                                "dataset_version_id": str(committed.id),
+                                "trace_id": trace_id,
+                            },
+                        )
+                        raise UploadCommitUncertainError()
+
+                    response = self._version_to_response(committed)
+                    if reservation_id is not None and reservation_token is not None:
+                        rec = await self._idempotency.get_by_id_for_update(
+                            verify_session,
+                            reservation_id=reservation_id,
+                            workspace_id=workspace_id,
+                        )
+                        if (
+                            rec is not None
+                            and rec.reservation_token == reservation_token
+                            and rec.status != "completed"
+                        ):
+                            await self._idempotency.mark_completed(
+                                verify_session,
+                                rec,
+                                dataset_id=committed.dataset_id,
+                                version_id=committed.id,
+                                response_payload=response.model_dump(mode="json"),
+                                request_fingerprint=final_fingerprint,
+                                now=datetime.now(UTC),
+                            )
+                    await verify_session.commit()
+                    logger.warning(
+                        "Upload DB commit succeeded despite client-side commit exception; "
+                        "preserving storage object",
+                        extra={
+                            "event": "upload_commit_verified_after_exception",
+                            "workspace_id": str(workspace_id),
+                            "user_id": str(user_id),
+                            "object_key": stored_meta.key.value,
+                            "dataset_id": str(response.dataset_id),
+                            "dataset_version_id": str(response.dataset_version_id),
+                            "error_type": type(original_exc).__name__,
+                            "trace_id": trace_id,
+                        },
+                    )
+                    return UploadOutcome(response=response, replayed=False)
+
+                await verify_session.rollback()
+        except UploadCommitUncertainError:
+            raise
+        except Exception as verify_exc:
+            logger.error(
+                "Upload commit outcome UNKNOWN (verification query failed); "
+                "preserving storage object for reconciliation",
                 extra={
-                    "event": "upload_idempotency_replayed",
+                    "event": "upload_commit_outcome_unknown",
                     "workspace_id": str(workspace_id),
                     "user_id": str(user_id),
-                    "trace_id": get_trace_id(),
+                    "object_key": stored_meta.key.value,
+                    "expected_sha256": stored_meta.sha256,
+                    "expected_size_bytes": stored_meta.size_bytes,
+                    "reservation_id": str(reservation_id) if reservation_id else None,
+                    "commit_error_type": type(original_exc).__name__,
+                    "verify_error_type": type(verify_exc).__name__,
+                    "trace_id": trace_id,
                 },
             )
-            return None, UploadResponse.model_validate(existing.response_payload)
+            raise UploadCommitUncertainError() from None
 
-        if existing.status == "in_progress" and existing.expires_at > now:
-            if existing.request_fingerprint != fingerprint:
-                raise IdempotencyConflictError()
-            raise UploadInProgressError()
-
-        # Either stale crashed reservation (expires_at <= now) or previously failed attempt:
-        # safely reclaim for retry within this transaction.
-        reclaimed = await self._idempotency.reset_for_retry(
-            session,
-            existing,
-            operation_type=operation_type,
-            target_dataset_id=target_dataset_id,
-            request_fingerprint=fingerprint,
-            now=now,
-            expires_at=expires_at,
+        # Fresh query positively proved no DatasetVersion references stored_meta.key.
+        logger.warning(
+            "Upload DB commit verified NOT committed; performing compensating delete",
+            extra={
+                "event": "upload_commit_verified_rolled_back",
+                "workspace_id": str(workspace_id),
+                "user_id": str(user_id),
+                "object_key": stored_meta.key.value,
+                "error_type": type(original_exc).__name__,
+                "trace_id": trace_id,
+            },
         )
-        return reclaimed, None
+        deleted = await self._compensate_delete(
+            object_key=stored_meta.key,
+            workspace_id=workspace_id,
+            user_id=user_id,
+            reason=f"db_commit_failed:{type(original_exc).__name__}",
+        )
+        if reservation_id is not None and reservation_token is not None:
+            await self._mark_reservation_outcome_fenced(
+                reservation_id=reservation_id,
+                reservation_token=reservation_token,
+                workspace_id=workspace_id,
+                status="failed" if deleted else "reconciliation_required",
+                error_code="DB_COMMIT_FAILED" if deleted else "COMPENSATION_DELETE_FAILED",
+                clear_pending_object_key=deleted,
+            )
+        raise original_exc
 
     async def upload_new_dataset(
         self,
-        session: AsyncSession,
         *,
         workspace_context: WorkspaceContext,
         dataset_input: DatasetCreateInput,
@@ -462,9 +951,8 @@ class DatasetUploadService:
         raw_idempotency_key: str | None,
         chunks: AsyncIterator[bytes],
     ) -> UploadOutcome:
-        """Stream, validate, store, and atomically register a new dataset and v1."""
+        """Stream, validate, store, and register a new dataset and v1."""
         return await self._handle_upload(
-            session,
             workspace_context=workspace_context,
             operation_type="create_dataset",
             dataset_input=dataset_input,
@@ -477,7 +965,6 @@ class DatasetUploadService:
 
     async def upload_new_version(
         self,
-        session: AsyncSession,
         *,
         workspace_context: WorkspaceContext,
         dataset_id: UUID,
@@ -487,10 +974,11 @@ class DatasetUploadService:
         chunks: AsyncIterator[bytes],
     ) -> UploadOutcome:
         """Stream, validate, store, and register the next immutable version of a dataset."""
-        # Fast existence/ownership pre-check before streaming potentially large bytes.
-        await self._datasets.get_dataset(session, workspace_context, dataset_id)
+        # Fast existence/ownership pre-check in a short transaction before streaming bytes.
+        async with self._session_factory() as check_session:
+            await self._datasets.get_dataset(check_session, workspace_context, dataset_id)
+            await check_session.rollback()
         return await self._handle_upload(
-            session,
             workspace_context=workspace_context,
             operation_type="create_version",
             dataset_input=None,
@@ -503,7 +991,6 @@ class DatasetUploadService:
 
     async def _handle_upload(
         self,
-        session: AsyncSession,
         *,
         workspace_context: WorkspaceContext,
         operation_type: str,
@@ -524,6 +1011,9 @@ class DatasetUploadService:
 
         await self._check_rate_limit(ws_id)
         await self._concurrency.acquire(ws_id)
+
+        reservation_id: UUID | None = None
+        reservation_token: UUID | None = None
         stored_meta: StorageObjectMetadata | None = None
         try:
             logger.info(
@@ -538,18 +1028,127 @@ class DatasetUploadService:
                     "trace_id": trace_id,
                 },
             )
-            # Release any read-only snapshot transaction before streaming bytes.
-            if session.in_transaction():
-                await session.rollback()
 
-            stored_meta = await _stream_and_store_file(
-                chunks=chunks,
-                storage=self._storage,
-                expected_format=expected_format,
+            pre_stream_fp = compute_pre_stream_fingerprint(
+                operation_type=operation_type,
+                target_dataset_id=target_dataset_id,
+                name=dataset_input.name if dataset_input is not None else None,
+                description=dataset_input.description if dataset_input is not None else None,
+                tags=dataset_input.tags if dataset_input is not None else None,
+                original_filename=safe_name,
+                file_format=expected_format,
                 declared_mime=declared_mime,
-                max_bytes=self._settings.storage_max_object_size_bytes,
-                chunk_size=self._settings.storage_chunk_size_bytes,
             )
+
+            # Stage 1 (short committed TX): reserve idempotency key or handle replay/recovery.
+            if idempotency_key is not None:
+                (
+                    reservation_id,
+                    reservation_token,
+                    replay,
+                    stored_final_fp,
+                    _is_legacy,
+                ) = await self._acquire_stage1_reservation(
+                    workspace_id=ws_id,
+                    user_id=user_id,
+                    idempotency_key=idempotency_key,
+                    operation_type=operation_type,
+                    target_dataset_id=target_dataset_id,
+                    pre_stream_fingerprint=pre_stream_fp,
+                )
+                if replay is not None:
+                    # Validate & hash uploaded bytes without writing any duplicate object.
+                    total_bytes, digest = await _stream_and_hash_for_replay(
+                        chunks=chunks,
+                        expected_format=expected_format,
+                        max_bytes=self._settings.storage_max_object_size_bytes,
+                        chunk_size=self._settings.storage_chunk_size_bytes,
+                    )
+                    incoming_fp = compute_upload_request_fingerprint(
+                        operation_type=operation_type,
+                        target_dataset_id=target_dataset_id,
+                        name=dataset_input.name if dataset_input is not None else None,
+                        description=dataset_input.description
+                        if dataset_input is not None
+                        else None,
+                        tags=dataset_input.tags if dataset_input is not None else None,
+                        original_filename=safe_name,
+                        file_format=expected_format,
+                        file_size_bytes=total_bytes,
+                        file_sha256=digest,
+                    )
+                    if stored_final_fp is not None and stored_final_fp != incoming_fp:
+                        logger.warning(
+                            "Idempotency key reused with conflicting file bytes",
+                            extra={
+                                "event": "upload_idempotency_conflict",
+                                "workspace_id": str(ws_id),
+                                "user_id": str(user_id),
+                                "trace_id": trace_id,
+                            },
+                        )
+                        raise IdempotencyConflictError()
+                    logger.info(
+                        "Returning replayed upload result for completed idempotency key",
+                        extra={
+                            "event": "upload_idempotency_replayed",
+                            "workspace_id": str(ws_id),
+                            "user_id": str(user_id),
+                            "trace_id": trace_id,
+                        },
+                    )
+                    return UploadOutcome(response=replay, replayed=True)
+
+            # Persist pending_object_key in a short committed TX BEFORE calling put_object().
+            object_key = StorageObjectKey.generate()
+            if reservation_id is not None and reservation_token is not None:
+                await self._persist_pending_object_key(
+                    reservation_id=reservation_id,
+                    reservation_token=reservation_token,
+                    workspace_id=ws_id,
+                    object_key=object_key,
+                )
+
+            # Streaming & storage publication (NO DB transaction held open!).
+            try:
+                stored_meta = await _stream_and_store_file(
+                    chunks=chunks,
+                    storage=self._storage,
+                    object_key=object_key,
+                    expected_format=expected_format,
+                    declared_mime=declared_mime,
+                    max_bytes=self._settings.storage_max_object_size_bytes,
+                    chunk_size=self._settings.storage_chunk_size_bytes,
+                )
+            except BaseException as stream_exc:
+                if reservation_id is not None and reservation_token is not None:
+                    err_code = (
+                        stream_exc.code if isinstance(stream_exc, DatasetError) else "STREAM_FAILED"
+                    )
+                    try:
+                        obj_exists = await asyncio.to_thread(self._storage.exists, object_key)
+                    except Exception:
+                        obj_exists = True
+                    if obj_exists:
+                        await self._mark_reservation_outcome_fenced(
+                            reservation_id=reservation_id,
+                            reservation_token=reservation_token,
+                            workspace_id=ws_id,
+                            status="reconciliation_required",
+                            error_code="STORAGE_STATE_UNCERTAIN",
+                            clear_pending_object_key=False,
+                        )
+                    else:
+                        await self._mark_reservation_outcome_fenced(
+                            reservation_id=reservation_id,
+                            reservation_token=reservation_token,
+                            workspace_id=ws_id,
+                            status="failed",
+                            error_code=err_code,
+                            clear_pending_object_key=True,
+                        )
+                raise
+
             logger.info(
                 "Upload validation and storage publication succeeded",
                 extra={
@@ -564,7 +1163,7 @@ class DatasetUploadService:
             )
 
             now = datetime.now(UTC)
-            fingerprint = compute_upload_request_fingerprint(
+            final_fingerprint = compute_upload_request_fingerprint(
                 operation_type=operation_type,
                 target_dataset_id=target_dataset_id,
                 name=dataset_input.name if dataset_input is not None else None,
@@ -576,99 +1175,167 @@ class DatasetUploadService:
                 file_sha256=stored_meta.sha256,
             )
 
-            idem_record: UploadIdempotencyKey | None = None
-            try:
-                if idempotency_key is not None:
-                    idem_record, replay = await self._acquire_idempotency_or_replay(
-                        session,
+            # Stage 2 (short committed TX): record checksum, size, and final fingerprint.
+            if reservation_id is not None and reservation_token is not None:
+                try:
+                    await self._persist_stage2_metadata(
+                        reservation_id=reservation_id,
+                        reservation_token=reservation_token,
+                        workspace_id=ws_id,
+                        final_fingerprint=final_fingerprint,
+                        stored_meta=stored_meta,
+                    )
+                except Exception as exc:
+                    deleted = await self._compensate_delete(
+                        object_key=stored_meta.key,
                         workspace_id=ws_id,
                         user_id=user_id,
-                        idempotency_key=idempotency_key,
-                        operation_type=operation_type,
-                        target_dataset_id=target_dataset_id,
-                        fingerprint=fingerprint,
+                        reason=f"stage2_metadata_failed:{type(exc).__name__}",
+                    )
+                    if not deleted:
+                        await self._mark_reservation_outcome_fenced(
+                            reservation_id=reservation_id,
+                            reservation_token=reservation_token,
+                            workspace_id=ws_id,
+                            status="reconciliation_required",
+                            error_code="COMPENSATION_DELETE_FAILED",
+                            clear_pending_object_key=False,
+                        )
+                    raise
+
+            # Stage 3 (short registration TX with explicit pre-commit vs ambiguous commit split).
+            response: UploadResponse | None = None
+            tx_session = self._session_factory()
+            commit_attempted = False
+            try:
+                async with tx_session as session:
+                    idem_record: UploadIdempotencyKey | None = None
+                    if reservation_id is not None and reservation_token is not None:
+                        idem_record = await self._idempotency.get_by_id_for_update(
+                            session,
+                            reservation_id=reservation_id,
+                            workspace_id=ws_id,
+                        )
+                        if (
+                            idem_record is None
+                            or idem_record.reservation_token != reservation_token
+                            or idem_record.status != "in_progress"
+                        ):
+                            raise UploadInProgressError()
+
+                    if operation_type == "create_dataset":
+                        assert dataset_input is not None
+                        dataset = await self._datasets.create_dataset(
+                            session, workspace_context, dataset_input, now=now
+                        )
+                        target_ds_id = dataset.id
+                    else:
+                        assert target_dataset_id is not None
+                        target_ds_id = target_dataset_id
+
+                    version = await self._datasets.create_version(
+                        session,
+                        workspace_context,
+                        target_ds_id,
+                        DatasetVersionCreateInput(
+                            original_filename=safe_name,
+                            file_format=expected_format,
+                            raw_storage_key=stored_meta.key.value,
+                            parquet_storage_key=None,
+                            file_size_bytes=stored_meta.size_bytes,
+                            sha256=stored_meta.sha256,
+                        ),
                         now=now,
                     )
-                    if replay is not None:
-                        await session.commit()
-                        await self._compensate_delete(
-                            object_key=stored_meta.key,
-                            workspace_id=ws_id,
-                            user_id=user_id,
-                            reason="idempotency_replay",
-                        )
-                        return UploadOutcome(response=replay, replayed=True)
-
-                if operation_type == "create_dataset":
-                    assert dataset_input is not None
-                    dataset = await self._datasets.create_dataset(
-                        session, workspace_context, dataset_input, now=now
-                    )
-                    target_ds_id = dataset.id
-                else:
-                    assert target_dataset_id is not None
-                    target_ds_id = target_dataset_id
-
-                version = await self._datasets.create_version(
-                    session,
-                    workspace_context,
-                    target_ds_id,
-                    DatasetVersionCreateInput(
-                        original_filename=safe_name,
-                        file_format=expected_format,
-                        raw_storage_key=stored_meta.key.value,
-                        parquet_storage_key=None,
-                        file_size_bytes=stored_meta.size_bytes,
-                        sha256=stored_meta.sha256,
-                    ),
-                    now=now,
-                )
-                response = self._to_response(
-                    dataset_id=target_ds_id,
-                    version_id=version.id,
-                    version_number=version.version_number,
-                    original_filename=version.original_filename,
-                    file_format=version.file_format,
-                    file_size_bytes=stored_meta.size_bytes,
-                    sha256=stored_meta.sha256,
-                    status=version.status,
-                    created_at=version.created_at,
-                )
-                if idem_record is not None:
-                    payload_dict: dict[str, Any] = response.model_dump(mode="json")
-                    await self._idempotency.mark_completed(
-                        session,
-                        idem_record,
+                    response = self._to_response(
                         dataset_id=target_ds_id,
                         version_id=version.id,
-                        response_payload=payload_dict,
-                        now=now,
+                        version_number=version.version_number,
+                        original_filename=version.original_filename,
+                        file_format=version.file_format,
+                        file_size_bytes=stored_meta.size_bytes,
+                        sha256=stored_meta.sha256,
+                        status=version.status,
+                        created_at=version.created_at,
                     )
-                await session.commit()
+                    if idem_record is not None:
+                        payload_dict: dict[str, Any] = response.model_dump(mode="json")
+                        await self._idempotency.mark_completed(
+                            session,
+                            idem_record,
+                            dataset_id=target_ds_id,
+                            version_id=version.id,
+                            response_payload=payload_dict,
+                            request_fingerprint=final_fingerprint,
+                            now=now,
+                        )
+
+                    commit_attempted = True
+                    await session.commit()
             except (
                 IdempotencyConflictError,
                 UploadInProgressError,
                 DatasetNotFoundError,
                 InvalidDatasetStateTransitionError,
             ) as exc:
-                await session.rollback()
-                await self._compensate_delete(
+                if commit_attempted:
+                    return await self._verify_commit_outcome_after_exception(
+                        workspace_id=ws_id,
+                        user_id=user_id,
+                        stored_meta=stored_meta,
+                        reservation_id=reservation_id,
+                        reservation_token=reservation_token,
+                        final_fingerprint=final_fingerprint,
+                        original_exc=exc,
+                    )
+                deleted = await self._compensate_delete(
                     object_key=stored_meta.key,
                     workspace_id=ws_id,
                     user_id=user_id,
                     reason=exc.code,
                 )
+                if reservation_id is not None and reservation_token is not None:
+                    await self._mark_reservation_outcome_fenced(
+                        reservation_id=reservation_id,
+                        reservation_token=reservation_token,
+                        workspace_id=ws_id,
+                        status="failed" if deleted else "reconciliation_required",
+                        error_code=exc.code if deleted else "COMPENSATION_DELETE_FAILED",
+                        clear_pending_object_key=deleted,
+                    )
                 raise
             except Exception as exc:
-                await session.rollback()
-                await self._compensate_delete(
+                if commit_attempted:
+                    return await self._verify_commit_outcome_after_exception(
+                        workspace_id=ws_id,
+                        user_id=user_id,
+                        stored_meta=stored_meta,
+                        reservation_id=reservation_id,
+                        reservation_token=reservation_token,
+                        final_fingerprint=final_fingerprint,
+                        original_exc=exc,
+                    )
+                # Failure occurred strictly BEFORE session.commit() was called.
+                deleted = await self._compensate_delete(
                     object_key=stored_meta.key,
                     workspace_id=ws_id,
                     user_id=user_id,
                     reason=f"db_registration_failed:{type(exc).__name__}",
                 )
+                if reservation_id is not None and reservation_token is not None:
+                    await self._mark_reservation_outcome_fenced(
+                        reservation_id=reservation_id,
+                        reservation_token=reservation_token,
+                        workspace_id=ws_id,
+                        status="failed" if deleted else "reconciliation_required",
+                        error_code=(
+                            "DB_REGISTRATION_FAILED" if deleted else "COMPENSATION_DELETE_FAILED"
+                        ),
+                        clear_pending_object_key=deleted,
+                    )
                 raise
 
+            assert response is not None
             logger.info(
                 "Dataset version registered after upload",
                 extra={

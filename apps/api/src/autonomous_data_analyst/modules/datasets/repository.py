@@ -228,6 +228,22 @@ class DatasetRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_version_by_raw_storage_key(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: UUID,
+        raw_storage_key: str,
+    ) -> DatasetVersion | None:
+        """Look up a committed version by workspace and opaque ``raw_storage_key``."""
+        result = await session.execute(
+            select(DatasetVersion).where(
+                DatasetVersion.workspace_id == workspace_id,
+                DatasetVersion.raw_storage_key == raw_storage_key,
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def list_versions(
         self,
         session: AsyncSession,

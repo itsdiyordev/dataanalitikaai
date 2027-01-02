@@ -18,7 +18,11 @@ from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import create_storage_backend
 from autonomous_data_analyst.modules.audit.repository import AuditRepository
 from autonomous_data_analyst.modules.audit.service import AuditService
-from autonomous_data_analyst.modules.datasets.router import router as datasets_router
+from autonomous_data_analyst.modules.datasets.router import create_datasets_router
+from autonomous_data_analyst.modules.datasets.upload_middleware import (
+    GlobalUploadAdmissionGuard,
+    UploadAdmissionMiddleware,
+)
 from autonomous_data_analyst.modules.datasets.upload_service import WorkspaceUploadConcurrencyGuard
 from autonomous_data_analyst.modules.identity import router as auth_router
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
@@ -32,7 +36,7 @@ API_V1_PREFIX = "/api/v1"
 logger = logging.getLogger("autonomous_data_analyst.lifecycle")
 
 
-def register_api_routers(app: FastAPI) -> None:
+def register_api_routers(app: FastAPI, settings: Settings) -> None:
     """Register versioned API routers.
 
     Domain module routers (datasets, analyses, artifacts, audit, settings) will
@@ -41,7 +45,7 @@ def register_api_routers(app: FastAPI) -> None:
     api_v1_router = APIRouter(prefix=API_V1_PREFIX)
     api_v1_router.include_router(auth_router)
     api_v1_router.include_router(workspaces_router)
-    api_v1_router.include_router(datasets_router)
+    api_v1_router.include_router(create_datasets_router(settings))
     app.include_router(api_v1_router)
 
 
@@ -116,9 +120,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.upload_concurrency_guard = WorkspaceUploadConcurrencyGuard(
         resolved_settings.upload_max_concurrent_per_workspace
     )
+    global_admission_guard = GlobalUploadAdmissionGuard(
+        resolved_settings.upload_max_global_concurrent
+    )
+    app.state.global_upload_admission_guard = global_admission_guard
 
     # Middleware runs in reverse order of registration: RequestContextMiddleware
-    # is added last so it wraps CORS and every route with a trace ID and timing.
+    # is added last so it wraps CORS, UploadAdmissionMiddleware, and every route
+    # with a trace ID and timing.
+    max_upload_body_size = (
+        resolved_settings.storage_max_object_size_bytes
+        + resolved_settings.upload_multipart_overhead_bytes
+    )
+    app.add_middleware(
+        UploadAdmissionMiddleware,
+        admission_guard=global_admission_guard,
+        max_body_size=max_upload_body_size,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.api_cors_origins,
@@ -141,6 +159,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(health_router)
-    register_api_routers(app)
+    register_api_routers(app, resolved_settings)
 
     return app

@@ -28,8 +28,8 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
     _ = capsys
     cfg = _make_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0008_create_upload_idempotency"]
-    assert len(list(scripts.walk_revisions())) == 8
+    assert scripts.get_heads() == ["0009_harden_upload_idempotency"]
+    assert len(list(scripts.walk_revisions())) == 9
     metadata = get_target_metadata()
     assert metadata is Base.metadata
     assert {

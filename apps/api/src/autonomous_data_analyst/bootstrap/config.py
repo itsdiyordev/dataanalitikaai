@@ -313,6 +313,18 @@ class Settings(BaseSettings):
         ge=65_536,
         le=16_777_216,
     )
+    upload_max_field_size_bytes: int = Field(
+        default=16_384,  # 16 KiB max non-file form field (covers 4000 UTF-8 chars)
+        alias="UPLOAD_MAX_FIELD_SIZE_BYTES",
+        ge=1024,
+        le=1_048_576,
+    )
+    upload_max_global_concurrent: int = Field(
+        default=16,  # Process-wide pre-parse multipart admission limit
+        alias="UPLOAD_MAX_GLOBAL_CONCURRENT",
+        ge=1,
+        le=256,
+    )
     upload_rate_limit_window_seconds: int = Field(
         default=300,
         alias="UPLOAD_RATE_LIMIT_WINDOW_SECONDS",

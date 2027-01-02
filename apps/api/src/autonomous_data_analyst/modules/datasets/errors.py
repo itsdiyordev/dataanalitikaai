@@ -171,3 +171,15 @@ class UploadInterruptedError(DatasetError):
     code = "UPLOAD_INTERRUPTED"
     message = "Upload stream was interrupted before completion."
     retryable = True
+
+
+class UploadCommitUncertainError(DatasetError):
+    """Raised when DB commit outcome cannot be confirmed; object is preserved safely."""
+
+    status_code = 503
+    code = "UPLOAD_COMMIT_UNCERTAIN"
+    message = (
+        "Upload commit outcome could not be confirmed. The stored file has been "
+        "preserved for reconciliation; please retry with the same Idempotency-Key."
+    )
+    retryable = True

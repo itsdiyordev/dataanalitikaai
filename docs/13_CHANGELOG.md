@@ -6,6 +6,20 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.2 remediation]` — 2027-01-02 (TASK 2.2 — Independent Review Remediation)
+
+> *Устранены 3 замечания P1 независимого ревью TASK 2.2 (`37c9b51`): реальная pre-parse защита multipart-тела, двухэтапные долговечные резервации идемпотентности (аддитивная миграция `0009_harden_upload_idempotency`) и безопасная обработка неопределённого `COMMIT`.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Защита тела `multipart/form-data` до парсинга:** удалён запаздывающий `Depends(_enforce_content_length_precheck)`; добавлена фабрика `create_datasets_router(settings)` с нативными параметрами FastAPI `0.170.9` (`max_body_size` и строгие `form_limits`: `max_files=1`, `max_fields=3|0`, `max_part_size=upload_max_field_size_bytes`); добавлен минимальный `UploadAdmissionMiddleware` (`GlobalUploadAdmissionGuard`, отклонение битого/превышающего `Content-Length` с 0 прочитанных байт и единый JSON `413 UPLOAD_TOO_LARGE`).
+- **Двухэтапная долговечная идемпотентность (`0009_harden_upload_idempotency`, `0008` не тронута):** Stage-1 короткая транзакция коммитит `in_progress` + `pre_stream_fingerprint` + fencing `reservation_token` до чтения файла; `pending_object_key` коммитится до вызова `StorageBackend.put_object()`; Stage-2 фиксирует `expected_sha256`, `expected_size_bytes` и финальный `request_fingerprint`; повтор `completed` хэшируется без записи дублирующего объекта (`_stream_and_hash_for_replay`).
+- **Неопределённый `COMMIT` и восстановление:** добавлен `UploadCommitUncertainError` (`503`); при любом исключении во время `await session.commit()` объект не удаляется вслепую — выполняется проверка через свежую сессию PostgreSQL (`_verify_commit_outcome_after_exception`); `reconcile_reservation()` сохраняет объекты закоммиченных `DatasetVersion` и очищает только неподтверждённые orphan-объекты (при сбое удаления сохраняет `pending_object_key` в `reconciliation_required`).
+- **Конфигурация (`bootstrap/config.py`):** добавлены `UPLOAD_MAX_FIELD_SIZE_BYTES` (`16384`) и `UPLOAD_MAX_GLOBAL_CONCURRENT` (`16`).
+- **Тесты:** добавлен `tests/unit/test_upload_body_limits.py` (прямые ASGI-тесты лимитов и `bytes_pulled`), расширен `tests/integration/test_upload_integration.py` (миграция `0008→0009→0008→0009`, видимость резервации до публикации, конкурентность, восстановление после сбоев и амбивалентного `COMMIT`).
+- **Документация:** исправлен [45_SECURE_UPLOAD_API_IMPLEMENTATION.md](./45_SECURE_UPLOAD_API_IMPLEMENTATION.md), обновлены `README.md` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.2]` — 2027-01-02 (TASK 2.2 — Secure Dataset Upload API)
 
 > *Реализован безопасный потоковый Upload API для **CSV** и **Apache Parquet** с долговечной идемпотентностью (`0008_create_upload_idempotency`), проверкой сигнатур и компенсирующим удалением объектов хранилища. XLSX исключён (`OD-008` остаётся `OPEN`).*

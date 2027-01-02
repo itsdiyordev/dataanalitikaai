@@ -207,6 +207,35 @@ def validate_idempotency_key(raw_key: str | None) -> str | None:
     return cleaned
 
 
+def compute_pre_stream_fingerprint(
+    *,
+    operation_type: str,
+    target_dataset_id: UUID | None,
+    name: str | None,
+    description: str | None,
+    tags: list[str] | None,
+    original_filename: str,
+    file_format: DatasetFileFormat,
+    declared_mime: str,
+) -> str:
+    """Compute Stage-1 canonical SHA-256 fingerprint known BEFORE streaming file bytes."""
+    payload = {
+        "declared_mime": declared_mime,
+        "description": description,
+        "file_format": file_format.value,
+        "name": name,
+        "operation_type": operation_type,
+        "original_filename": original_filename,
+        "stage": 1,
+        "tags": tags if tags is not None else [],
+        "target_dataset_id": str(target_dataset_id) if target_dataset_id is not None else None,
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def compute_upload_request_fingerprint(
     *,
     operation_type: str,
@@ -219,7 +248,7 @@ def compute_upload_request_fingerprint(
     file_size_bytes: int,
     file_sha256: str,
 ) -> str:
-    """Compute canonical SHA-256 fingerprint for safe idempotency conflict detection."""
+    """Compute Stage-2 canonical SHA-256 fingerprint including file checksum and size."""
     payload = {
         "description": description,
         "file_format": file_format.value,
