@@ -1,6 +1,6 @@
 # Autonomous AI Data Analyst Platform
 
-> **Статус проекта:** `Phase 1 — Architecture & Foundation: COMPLETED / CLOSED (TASK 1.12) | Phase 2 — Core Data Analyst (M1): READY TO START (NOT STARTED)`
+> **Статус проекта:** `Phase 2 — Core Data Analyst (M1): IN PROGRESS (TASK 2.1 — Dataset Registry & Versioning Foundation) | Phase 1: COMPLETED / ACCEPTED (TASK 1.12, 36f64c0)`
 >
 > Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, фикс heartbeat TASK 1.8.1.2), **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5–1.7.5.1; **7 обязательных job'ов на `ubuntu-24.04`**), **Authentication Foundation** (`modules/identity/`, TASK 1.8–1.8.1), **Personal Workspace / Membership / `WorkspaceContext`** (`modules/workspaces/`, `FR-086`, TASK 1.9–1.9.1), **Base Audit Trail Foundation** (`modules/audit/`, `FR-083`, `SEC-019`, `BCM-14`, TASK 1.10–1.10.1) и **DuckDB Security Feasibility Spike** (`workers/analytics_worker/`, `ADR-007`, TASK 1.11 — **Option B подтверждён**). Production `Analytics Worker` (`SEC-028`), Upload API, ECharts, S3-адаптер, PostgreSQL RLS (`OD-014`), командный RBAC (`FR-087`, Phase 4), Python sandbox (`OD-006`) и Audit Center / `FR-084` / `FR-085` / `FR-093` (Phase 4) **не** реализованы.
 
@@ -20,13 +20,13 @@
 
 | Параметр | Значение |
 |---|---|
-| **Текущая / последняя задача** | `TASK 1.12 — Phase 1 Final Review & Closeout` (ожидается независимое ревью ZIP-архива) |
-| **Статус Phase 1** | **`COMPLETED / CLOSED`** (Architecture & Foundation, TASK 1.1–1.12; CI 7/7) |
-| **Статус Phase 2 (M1)** | **`READY TO START` — реализация `NOT STARTED`** |
+| **Текущая задача** | `TASK 2.1 — Dataset Registry & Versioning Foundation` (`MOD-05`, миграция `0007_create_dataset_registry`) |
+| **Статус Phase 1** | **`COMPLETED / ACCEPTED`** (Architecture & Foundation, TASK 1.1–1.12, commit `36f64c0`) |
+| **Статус Phase 2 (M1)** | **`IN PROGRESS` — основа реестра датасетов (`TASK 2.1`); File Analyst MVP ещё НЕ функционален** |
 | **Версия baseline продуктов** | `v1.0.0-baseline` (утвержденная документация Phase 0, **не** релиз ПО) |
-| **Реализованные фундаменты** | Backend (`docs/26`), Frontend (`docs/27`), Database (`docs/28`), Storage (`docs/29`–`30`), Dev Infra / Redis / Taskiq (`docs/31`–`32`), Transactional Outbox & Dispatcher (`docs/33`–`37`), Linux CI (`docs/38`–`39`, **7 обязательных job'ов** на `ubuntu-24.04`), Authentication (`docs/40`), Personal Workspace & `WorkspaceContext` (`docs/41`), Base Audit Trail Foundation (`docs/42`, TASK 1.10–1.10.1), DuckDB Security Feasibility Spike (`docs/43`, TASK 1.11 — **Option B экспериментально подтверждён**, это **не** production DuckDB execution engine) |
-| **Уже реализовано (в части аудита и DuckDB)** | Base Audit Trail Foundation (`modules/audit/`, `FR-083`/`SEC-019` база); DuckDB Security Feasibility Spike (`workers/analytics_worker/src/analytics_worker/spike/`); доказательство доверенной загрузки Parquet через PyArrow; демонстрация Arrow-регистрации и блокировки конфигурации DuckDB |
-| **Ещё не реализовано** | Production Dataset Upload API; Dataset Registry и production Dataset Management; production Analytics Worker (`SEC-028`) и сервис выполнения SQL; production `SQLGlot` validation pipeline (`SEC-011`); Profiling и Data Quality; ECharts; S3-compatible storage adapter; PostgreSQL RLS (`OD-014` — **OPEN**); Team RBAC (`FR-087`, Phase 4); LLM и AI-анализ; Audit Center UI, поиск, экспорт, retention и публичная проверка целостности (`FR-084`/`FR-085`/`FR-093`, Phase 4); XLSX-парсер (`OD-008` — **OPEN**); Python sandbox (`OD-006` — **OPEN**) |
+| **Реализованные фундаменты** | Backend (`docs/26`), Frontend (`docs/27`), Database (`docs/28`), Storage (`docs/29`–`30`), Dev Infra / Redis / Taskiq (`docs/31`–`32`), Transactional Outbox & Dispatcher (`docs/33`–`37`), Linux CI (`docs/38`–`39`, **7 обязательных job'ов** на `ubuntu-24.04`), Authentication (`docs/40`), Personal Workspace & `WorkspaceContext` (`docs/41`), Base Audit Trail Foundation (`docs/42`, TASK 1.10–1.10.1), DuckDB Security Feasibility Spike (`docs/43`, TASK 1.11 — **Option B экспериментально подтверждён**, это **не** production DuckDB execution engine), Dataset Registry & Versioning Foundation (`docs/44`, TASK 2.1 — `datasets`/`dataset_versions`, `0007`) |
+| **Уже реализовано (в части аудита, DuckDB и датасетов)** | Base Audit Trail Foundation (`modules/audit/`, `FR-083`/`SEC-019` база); DuckDB Security Feasibility Spike (`workers/analytics_worker/src/analytics_worker/spike/`); доказательство доверенной загрузки Parquet через PyArrow; демонстрация Arrow-регистрации и блокировки конфигурации DuckDB; Dataset Registry & Versioning Foundation (`modules/datasets/`, `0007_create_dataset_registry`) |
+| **Ещё не реализовано** | Production Dataset Upload API; production Dataset Management HTTP API; production Analytics Worker (`SEC-028`) и сервис выполнения SQL; production `SQLGlot` validation pipeline (`SEC-011`); Profiling и Data Quality; ECharts; S3-compatible storage adapter; PostgreSQL RLS (`OD-014` — **OPEN**); Team RBAC (`FR-087`, Phase 4); LLM и AI-анализ; Audit Center UI, поиск, экспорт, retention и публичная проверка целостности (`FR-084`/`FR-085`/`FR-093`, Phase 4); XLSX-парсер (`OD-008` — **OPEN**); Python sandbox (`OD-006` — **OPEN**) |
 
 ---
 
@@ -35,8 +35,8 @@
 | Фаза | Название | Основное содержание | Статус |
 |---|---|---|---|
 | **Phase 0** | Product Discovery & Requirements | Требования, роли, user stories, каталог модулей, NFR, security baseline, AC, 8 ADR, аудит трассируемости, Owner Sign-Off | **Завершена как документационный baseline (`v1.0.0-baseline`)** |
-| **Phase 1** | Architecture & Foundation | TASK 1.1–1.2 (архитектура и структура), TASK 1.3–1.7 (backend, frontend, DB, storage, Dev Infra/Redis/Taskiq), TASK 1.7.2–1.7.5 (outbox, dispatcher, CI), TASK 1.8–1.8.1.2 (auth и hardening), TASK 1.9–1.9.1 (personal workspace и целостность), TASK 1.10–1.10.1 (Base Audit Trail Foundation и ремедиация), TASK 1.11–1.11.1.1 (DuckDB Security Feasibility Spike и сверка документации), TASK 1.12 (финальный аудит и закрытие) | **`COMPLETED / CLOSED`** (TASK 1.12; ожидается финальное независимое ревью ZIP) |
-| **Phase 2** | Data Analyst MVP (Core, M1) | Загрузка файлов, валидация, Parquet, Profiling, Data Quality, DuckDB, Dataset Management, Dashboard | **`READY TO START` (`NOT STARTED`)** |
+| **Phase 1** | Architecture & Foundation | TASK 1.1–1.2 (архитектура и структура), TASK 1.3–1.7 (backend, frontend, DB, storage, Dev Infra/Redis/Taskiq), TASK 1.7.2–1.7.5 (outbox, dispatcher, CI), TASK 1.8–1.8.1.2 (auth и hardening), TASK 1.9–1.9.1 (personal workspace и целостность), TASK 1.10–1.10.1 (Base Audit Trail Foundation и ремедиация), TASK 1.11–1.11.1.1 (DuckDB Security Feasibility Spike и сверка документации), TASK 1.12 (финальный аудит и закрытие) | **`COMPLETED / ACCEPTED`** (TASK 1.12, `36f64c0`) |
+| **Phase 2** | Data Analyst MVP (Core, M1) | TASK 2.1 (Dataset Registry & Versioning); далее: загрузка файлов, валидация, Parquet, Profiling, Data Quality, DuckDB, Dashboard | **`IN PROGRESS` (`TASK 2.1`)** |
 | **Phase 3** | AI Intelligence Engine (MVP v1.0, M2) | LLM Gateway, Intent Classification, Query Planner, Text-to-SQL, SQLGlot Validation, Result Validation, графики и объяснения | Не начата |
 | **Phase 4** | Production Engineering & Security | RBAC, команды, изолированный Python sandbox (`MOD-13`), AI eval suite, observability, backup/recovery | Не начата |
 | **Phase 5** | Live Analytics & Advanced AI | DB connectors (PostgreSQL+), Semantic Layer, RCA, Anomaly Detection, статистика, Automated Insights, Report Builder | Не начата |
@@ -92,6 +92,7 @@
 | 41 | [docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md](./docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md) | Персональный workspace (`FR-086`, `MOD-29`), членство, `WorkspaceContext`, атомарная регистрация, backfill `0004`, составной FK `0005` |
 | 42 | [docs/42_BASE_AUDIT_IMPLEMENTATION.md](./docs/42_BASE_AUDIT_IMPLEMENTATION.md) | Основа append-only hash-chain аудита (`FR-083`, `SEC-019`, `BCM-14`, `MOD-28`), миграция `0006`, триггеры, роль `ada_audit_writer` |
 | 43 | [docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md](./docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md) | DuckDB `2.0.1` + PyArrow `27.0.0` spike (`ADR-007`), эксперименты A–E, сравнение A/B/C, выбор Option B |
+| 44 | [docs/44_DATASET_REGISTRY_IMPLEMENTATION.md](./docs/44_DATASET_REGISTRY_IMPLEMENTATION.md) | Реестр датасетов и неизменяемое версионирование (`MOD-05`, `ADR-008`), миграция `0007`, составные FK |
 | Dev | [CONTRIBUTING.md](./CONTRIBUTING.md) | Правила именования, веток, коммитов, секретов, тестирования |
 | ADR | [docs/architecture/adr/ADR-001-mvp-scope.md](./docs/architecture/adr/ADR-001-mvp-scope.md) | 8 ADR: **6 ACCEPTED**, **2 ACCEPTED (PARTIAL SCOPE)** — `OD-006` и `OD-008` остаются `OPEN` |
 | Диаграммы | [docs/architecture/diagrams/01_c4_system_context.md](./docs/architecture/diagrams/01_c4_system_context.md) | 8 Mermaid-диаграмм (C4, Backend, Data Flow, AI Sequence, Outbox, Security, Deployment) |

@@ -6,12 +6,28 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.1]` — 2027-01-02 (TASK 2.1 — Dataset Registry & Versioning Foundation)
+
+> *Старт **Phase 2 — Core Data Analyst (M1)**: реализована доменная и БД-основа реестра датасетов и неизменяемого версионирования (`MOD-05`, `ADR-008`, миграция `0007_create_dataset_registry`). File Analyst MVP ещё НЕ функционален.*
+
+### Добавлено (Added)
+- **Модуль `modules/datasets/`:** `enums.py`, `errors.py`, `models.py` (`Dataset`, `DatasetVersion`), `schemas.py`, `repository.py` (100% workspace-scoped, без commit/rollback), `service.py` (`DatasetRegistryService`, требует `WorkspaceContext`, `FOR UPDATE` сериализация нумерации версий и смены `current_version_id`).
+- **Миграция Alembic `0007_create_dataset_registry`:** таблицы `datasets` и `dataset_versions`, составные FK `fk_dataset_versions_dataset_workspace`, `fk_dataset_versions_parent_scope`, `fk_datasets_current_version_scope`, `UNIQUE(dataset_id, version_number)`, частичные уникальные индексы storage keys, обратимый `downgrade()`.
+- **Интеграция:** регистрация в `model_registry.py` и обработчик `DatasetError` в `bootstrap/error_handlers.py`.
+- **Тесты:** `tests/unit/test_datasets_unit.py` и `tests/integration/test_datasets_integration.py` (PostgreSQL 18), обновлены проверки Alembic head (`0007_create_dataset_registry`).
+- **Документация:** [44_DATASET_REGISTRY_IMPLEMENTATION.md](./44_DATASET_REGISTRY_IMPLEMENTATION.md), обновлены `README.md`, `docs/17`, `docs/25`.
+
+### Вне области / Открытые решения
+- Upload API, парсеры CSV/Parquet/XLSX (`OD-008` **`OPEN`**), Profiling, Data Quality, Taskiq-задачи, production DuckDB (`SEC-028` не завершён), ECharts, Frontend, LLM, `OD-006`/`OD-014` (`OPEN`).
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.12]` — 2027-01-02 (TASK 1.12 — Phase 1 Final Review & Closeout)
 
 > *Финальный независимый аудит и закрытие **Phase 1 — Architecture & Foundation** (без изменений кода, тестов, зависимостей, миграций или CI).*
 
 ### Зафиксированные статусы
-- **Phase 1 — Architecture & Foundation:** **`COMPLETED / CLOSED`** (0 BLOCKER, 0 P1; CI run #12 — `7/7` обязательных job'ов `success`; `313` tracked-файлов, `0` секретов, `0` реальных `.env`, `5` lockfiles, `6` миграций Alembic `0001`–`0006`).
+- **Phase 1 — Architecture & Foundation:** **`COMPLETED / ACCEPTED`** (0 BLOCKER, 0 P1; принятый финальный CI run `#13` / `53256332211` на коммите `36f64c0`; `313` tracked-файлов, `0` секретов, `0` реальных `.env`, `5` lockfiles, `6` миграций Alembic `0001`–`0006`).
 - **Phase 2 — Core Data Analyst (M1):** **`READY TO START`**; реализация **`NOT STARTED`**.
 - **Открытые решения сохранены без изменений:** `OD-006` (`OPEN`, Phase 4), `OD-008` (`OPEN`, закрыть до реализации XLSX-парсера в Phase 2), `OD-014` (`OPEN`, Phase 4); `SEC-028` и `MOD-13` **не** завершены / **не** реализованы.
 - **Утверждённые решения сохранены:** `OD-001`, `OD-002`, `OD-003`, `OD-004`, `OD-007`, `OD-009`, `OD-012` (`ACCEPTED`).

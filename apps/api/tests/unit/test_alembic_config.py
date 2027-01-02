@@ -28,8 +28,8 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
     _ = capsys
     cfg = _make_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0006_create_audit_events"]
-    assert len(list(scripts.walk_revisions())) == 6
+    assert scripts.get_heads() == ["0007_create_dataset_registry"]
+    assert len(list(scripts.walk_revisions())) == 7
     metadata = get_target_metadata()
     assert metadata is Base.metadata
     assert {
@@ -40,6 +40,8 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
         "workspaces",
         "workspace_memberships",
         "audit_events",
+        "datasets",
+        "dataset_versions",
     }.issubset(metadata.tables.keys())
     audit_table = metadata.tables["audit_events"]
     assert len(audit_table.foreign_key_constraints) == 0
@@ -49,6 +51,13 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
         "ck_audit_events_chain_position_positive",
         "ck_audit_events_chain_scope_matches_workspace",
     }
+    ds_fk_names = {fk.name for fk in metadata.tables["datasets"].foreign_key_constraints}
+    assert "fk_datasets_current_version_scope" in ds_fk_names
+    dsv_fk_names = {fk.name for fk in metadata.tables["dataset_versions"].foreign_key_constraints}
+    assert {
+        "fk_dataset_versions_dataset_workspace",
+        "fk_dataset_versions_parent_scope",
+    }.issubset(dsv_fk_names)
     membership_fks = {
         fk.name: (
             [el.parent.name for el in fk.elements],

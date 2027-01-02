@@ -29,7 +29,7 @@
 | `bootstrap/` | Placeholder | Composition root, сборка DI/порта, жизненный цикл | Phase 1.2/1.3 |
 | `modules/identity/` | Placeholder | `BCM-01` Identity & Auth (`MOD-02`), `BCM-02` User Mgmt (`MOD-01`) | Phase 1 |
 | `modules/workspaces/` | Placeholder | `BCM-03` Workspace Mgmt (`MOD-29`) | Phase 1 (orgs Ph4) |
-| `modules/datasets/` | Placeholder | `BCM-04` Dataset Mgmt (`MOD-05`–`07`), `BCM-05` File Upload (`MOD-04`), `BCM-06` Data Source Registry | M1 (Ph2; live Ph5) |
+| `modules/datasets/` | Implemented (registry foundation) | `BCM-04` Dataset Mgmt (`MOD-05`, `TASK 2.1`: `datasets`, `dataset_versions`, `0007`); Upload/Parsing/Profiling/Quality — later Ph2 | M1 (Ph2; live Ph5) |
 | `modules/analyses/` | Placeholder | `BCM-07` Orchestration (`MOD-09`, `10`, `16`), `BCM-08` LLM Gateway, `BCM-09` Query Planning (`MOD-11`, `12`), `BCM-10` SQL Validation (`MOD-14`), `BCM-11` Visualization (`MOD-18`), `BCM-13` Reports (`MOD-22`) | M1 shell / M2 (Ph3) |
 | `modules/artifacts/` | Placeholder | `BCM-12` Artifact Management (`StorageBackend` фасад, SHA-256, cleanup) | Phase 1–2 |
 | `modules/audit/` | Implemented (foundation) | `BCM-14` Audit Logging (`MOD-28`, append-only hash-chain, `TASK 1.10`; Audit Center / Phase 4 deferred) | Phase 1 (ext. Ph2–4) |
