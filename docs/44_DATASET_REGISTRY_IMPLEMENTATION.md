@@ -62,19 +62,21 @@
 
 ---
 
-## 3. Конкурентность и транзакции
+## 3. Конкурентность, неизменяемость и транзакции
 
-- `DatasetRepository` и `DatasetRegistryService` **никогда не делают `commit()` или `rollback()` самостоятельно** (транзакцией владеет вызывающий слой).
-- При выделении следующего `version_number` и смене `current_version_id` сервис сначала берёт `SELECT ... FROM datasets WHERE id = :id AND workspace_id = :ws FOR UPDATE`.
+- `DatasetRepository` и `DatasetRegistryService` **никогда не делают `commit()` или `rollback()` самостоятельно** (транзакцией владеет вызывающий слой). После `IntegrityError` / `DuplicateVersionNumberError` вызывающий код обязан явно выполнить `await session.rollback()` перед дальнейшими операциями с сессией.
+- Порядок блокировок (без deadlock): сначала `SELECT ... FROM datasets WHERE id = :id AND workspace_id = :ws FOR UPDATE`, затем `SELECT ... FROM dataset_versions ... FOR UPDATE` (`get_version_for_update()`).
 - Уникальный индекс `uq_dataset_versions_dataset_version_number` служит финальной защитой PostgreSQL (конфликт транслируется в `DuplicateVersionNumberError`).
-- Машина состояний `FR-014`: `uploaded → validating → converting → profiling → ready` (или `failed` с любого незавершённого шага); переход в `ready` запрещён без `parquet_storage_key` и `sha256`; в `current_version_id` можно продвинуть только версию в статусе `ready`.
+- Машина состояний `FR-014`: `uploaded → validating → converting → profiling → ready` (или `failed` с любого незавершённого шага). **`ready` и `failed` являются терминальными и неизменяемыми** — запрет защищён как в `DatasetRegistryService.transition_version_status()`, так и в `DatasetRepository.update_version_processing_state()`.
+- Переход в `ready` разрешён только при наличии всех обязательных метаданных целостности: `parquet_storage_key`, `sha256`, `file_size_bytes`, `row_count`, `col_count`.
+- В `current_version_id` можно продвинуть только версию в статусе `ready`, принадлежащую тому же `(dataset_id, workspace_id)`.
 
 ---
 
 ## 4. Покрытие тестами
 
 - `apps/api/tests/unit/test_datasets_unit.py`: валидация полей/тегов/имени файла/ключей/`sha256`/`quality_score`/`error_code`, матрицы допустимых переходов состояний.
-- `apps/api/tests/integration/test_datasets_integration.py` (реальный PostgreSQL 18): миграция `0006 → 0007 → 0006 → 0007` с сохранением данных Phase 1, все составные FK (`dataset_versions`, `current_version_id`, `parent_version_id`), уникальность `(dataset_id, version_number)` и storage keys, `CHECK` `deleted_at`/`status`, изоляция workspace, конкурентная вставка 10 версий (`1..10`), полный цикл `FR-014` и продвижение `current_version_id`, мягкое удаление, откат транзакции.
+- `apps/api/tests/integration/test_datasets_integration.py` (реальный PostgreSQL 18): миграция `0006 → 0007 → 0006 → 0007` с сохранением данных Phase 1, все составные FK (`dataset_versions`, `current_version_id`, `parent_version_id`), уникальность `(dataset_id, version_number)` и storage keys, `CHECK` `deleted_at`/`status`, изоляция workspace, конкурентная вставка 10 версий (`1..10`), конкурентный `set_current_version()`, неизменяемость `READY`/`FAILED` на уровне сервиса и репозитория, проверка всех обязательных полей для `READY`, поведение транзакции после `IntegrityError` (`PendingRollbackError` → явный `rollback()` → восстановление сессии), мягкое удаление, откат транзакции.
 - `apps/api/tests/unit/test_alembic_config.py`: head `0007_create_dataset_registry`, 7 ревизий, наличие составных FK в `Base.metadata`.
 
 ---

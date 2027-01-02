@@ -6,10 +6,12 @@ Security & transaction rules:
 - Cross-workspace lookups raise generic ``DatasetNotFoundError`` /
   ``DatasetVersionNotFoundError`` without disclosing foreign resource existence.
 - Service methods participate in caller-owned PostgreSQL transactions and NEVER
-  commit or roll back independently.
-- Concurrent version creation and ``current_version_id`` assignment serialize
-  via ``SELECT ... FROM datasets ... FOR UPDATE``; database constraints provide
-  the final integrity backstop.
+  commit or roll back independently. After an ``IntegrityError`` or
+  ``DuplicateVersionNumberError``, the caller MUST call ``await session.rollback()``
+  before executing further statements on the session.
+- Lock ordering (deadlock-free): parent ``datasets`` row ``FOR UPDATE`` first,
+  then ``dataset_versions`` row ``FOR UPDATE``. Database constraints provide the
+  final integrity backstop.
 """
 
 from datetime import UTC, datetime
@@ -289,7 +291,7 @@ class DatasetRegistryService:
         updates: DatasetVersionProcessingUpdateInput | None = None,
     ) -> DatasetVersion:
         """Transition a dataset version along the approved FR-014 state machine."""
-        version = await self._repository.get_version(
+        version = await self._repository.get_version_for_update(
             session,
             workspace_id=workspace_context.workspace_id,
             dataset_id=dataset_id,
@@ -310,9 +312,23 @@ class DatasetRegistryService:
                 else version.parquet_storage_key
             )
             effective_sha = meta.sha256 if meta.sha256 is not None else version.sha256
-            if not effective_key or not effective_sha:
+            effective_size = (
+                meta.file_size_bytes
+                if meta.file_size_bytes is not None
+                else version.file_size_bytes
+            )
+            effective_rows = meta.row_count if meta.row_count is not None else version.row_count
+            effective_cols = meta.col_count if meta.col_count is not None else version.col_count
+            if (
+                not effective_key
+                or not effective_sha
+                or effective_size is None
+                or effective_rows is None
+                or effective_cols is None
+            ):
                 raise DatasetValidationError(
-                    "parquet_storage_key and sha256 are required before marking version ready."
+                    "parquet_storage_key, sha256, file_size_bytes, row_count, and col_count "
+                    "are required before marking version ready."
                 )
 
         effective_error_code = (
@@ -356,7 +372,7 @@ class DatasetRegistryService:
                 "Cannot change current version of a deleted dataset."
             )
 
-        version = await self._repository.get_version(
+        version = await self._repository.get_version_for_update(
             session,
             workspace_id=workspace_context.workspace_id,
             dataset_id=dataset.id,

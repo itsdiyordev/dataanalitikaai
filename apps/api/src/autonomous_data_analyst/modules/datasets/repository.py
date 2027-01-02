@@ -14,6 +14,11 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from autonomous_data_analyst.modules.datasets.enums import (
+    ALLOWED_VERSION_TRANSITIONS,
+    DatasetVersionStatus,
+)
+from autonomous_data_analyst.modules.datasets.errors import InvalidVersionStateTransitionError
 from autonomous_data_analyst.modules.datasets.models import Dataset, DatasetVersion
 
 
@@ -186,6 +191,26 @@ class DatasetRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_version_for_update(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: UUID,
+        dataset_id: UUID,
+        version_id: UUID,
+    ) -> DatasetVersion | None:
+        """Lock a dataset version row to serialize lifecycle transitions."""
+        result = await session.execute(
+            select(DatasetVersion)
+            .where(
+                DatasetVersion.workspace_id == workspace_id,
+                DatasetVersion.dataset_id == dataset_id,
+                DatasetVersion.id == version_id,
+            )
+            .with_for_update()
+        )
+        return result.scalar_one_or_none()
+
     async def get_version_by_number(
         self,
         session: AsyncSession,
@@ -282,7 +307,20 @@ class DatasetRepository:
         quality_report_json: dict[str, Any] | None,
         quality_score: Decimal | None,
     ) -> DatasetVersion:
-        """Update only lifecycle and derived processing metadata on a version."""
+        """Update only lifecycle and derived processing metadata on a non-terminal version.
+
+        Enforces the immutable-version invariant even if called directly:
+        ``READY`` and ``FAILED`` versions are terminal and cannot be modified.
+        """
+        current_status = DatasetVersionStatus(version.status)
+        if current_status in (DatasetVersionStatus.READY, DatasetVersionStatus.FAILED):
+            raise InvalidVersionStateTransitionError(
+                f"Cannot modify terminal dataset version in status '{current_status.value}'."
+            )
+        target_status = DatasetVersionStatus(status)
+        if target_status not in ALLOWED_VERSION_TRANSITIONS[current_status]:
+            raise InvalidVersionStateTransitionError()
+
         version.status = status
         version.error_code = error_code
         if parquet_storage_key is not None:

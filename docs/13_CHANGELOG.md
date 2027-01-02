@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.1 remediation]` — 2027-01-02 (TASK 2.1 — Independent Review Remediation)
+
+> *Усиление контракта неизменяемости версий датасетов, блокировок `FOR UPDATE`, проверки обязательных метаданных `READY` и регрессионных тестов транзакций (без изменений миграции `0007` и без начала TASK 2.2).*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **`DatasetRepository` (`modules/datasets/repository.py`):** добавлен `get_version_for_update()`; `update_version_processing_state()` теперь запрещает любую модификацию терминальных версий (`READY`, `FAILED`) и проверяет `ALLOWED_VERSION_TRANSITIONS`.
+- **`DatasetRegistryService` (`modules/datasets/service.py`):** переходы статуса и продвижение `current_version_id` используют `FOR UPDATE` (порядок `datasets` → `dataset_versions`); переход в `READY` теперь требует полный набор метаданных целостности (`parquet_storage_key`, `sha256`, `file_size_bytes`, `row_count`, `col_count`); явно задокументировано требование `await session.rollback()` у вызывающего кода после `IntegrityError`/`DuplicateVersionNumberError`.
+- **Очистка:** удалены лишние пустые `.gitkeep` в `modules/datasets/` и `migrations/versions/`.
+- **Тесты:** добавлен `test_version_immutability_integrity_metadata_concurrency_and_tx_rollback` (неизменяемость `READY`/`FAILED`, запрещённые пропуски стадий, неполные метаданные `READY`, конкурентный `set_current_version()`, поведение `PendingRollbackError` → `rollback()`).
+- **Документация:** обновлены [44_DATASET_REGISTRY_IMPLEMENTATION.md](./44_DATASET_REGISTRY_IMPLEMENTATION.md) и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.1]` — 2027-01-02 (TASK 2.1 — Dataset Registry & Versioning Foundation)
 
 > *Старт **Phase 2 — Core Data Analyst (M1)**: реализована доменная и БД-основа реестра датасетов и неизменяемого версионирования (`MOD-05`, `ADR-008`, миграция `0007_create_dataset_registry`). File Analyst MVP ещё НЕ функционален.*

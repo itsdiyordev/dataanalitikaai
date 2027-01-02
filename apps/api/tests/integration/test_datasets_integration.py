@@ -14,7 +14,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, PendingRollbackError
 
 from autonomous_data_analyst.bootstrap.config import AppEnv, Settings, get_settings
 from autonomous_data_analyst.infrastructure.database import DatabaseManager, session_scope
@@ -505,6 +505,267 @@ def test_workspace_isolation_lifecycle_and_concurrency(migrated_ds_db: str) -> N
                     )
                     == 10
                 )
+        finally:
+            await _cleanup_users(mgr, users)
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_version_immutability_integrity_metadata_concurrency_and_tx_rollback(
+    migrated_ds_db: str,
+) -> None:
+    """Remediation tests: terminal immutability, READY checks, concurrent promote, tx rollback."""
+
+    async def scenario() -> None:
+        mgr = DatabaseManager.from_settings(_settings())
+        users: list[UUID] = []
+        try:
+            u_a, ws_a = await _seed_user_and_workspace(mgr, "ds_rem_a")
+            u_b, ws_b = await _seed_user_and_workspace(mgr, "ds_rem_b")
+            users.extend([u_a, u_b])
+            ctx_a = _make_ctx(u_a, ws_a)
+            ctx_b = _make_ctx(u_b, ws_b)
+            repo = DatasetRepository()
+            svc = DatasetRegistryService(repo)
+
+            async with session_scope(mgr.session_factory) as s:
+                ds_a1 = await svc.create_dataset(s, ctx_a, DatasetCreateInput(name="Rem A1"))
+                ds_a2 = await svc.create_dataset(s, ctx_a, DatasetCreateInput(name="Rem A2"))
+                ds_b1 = await svc.create_dataset(s, ctx_b, DatasetCreateInput(name="Rem B1"))
+                v1 = await svc.create_version(
+                    s,
+                    ctx_a,
+                    ds_a1.id,
+                    DatasetVersionCreateInput(
+                        original_filename="v1.parquet", file_format=DatasetFileFormat.PARQUET
+                    ),
+                )
+                v2 = await svc.create_version(
+                    s,
+                    ctx_a,
+                    ds_a1.id,
+                    DatasetVersionCreateInput(
+                        original_filename="v2.parquet", file_format=DatasetFileFormat.PARQUET
+                    ),
+                )
+                v_fail = await svc.create_version(
+                    s,
+                    ctx_a,
+                    ds_a1.id,
+                    DatasetVersionCreateInput(
+                        original_filename="vf.csv", file_format=DatasetFileFormat.CSV
+                    ),
+                )
+                v_b = await svc.create_version(
+                    s,
+                    ctx_b,
+                    ds_b1.id,
+                    DatasetVersionCreateInput(
+                        original_filename="vb.parquet", file_format=DatasetFileFormat.PARQUET
+                    ),
+                )
+                ds_a1_id, ds_a2_id = ds_a1.id, ds_a2.id
+                ds_b1_id = ds_b1.id
+                v1_id, v2_id, v_fail_id, v_b_id = v1.id, v2.id, v_fail.id, v_b.id
+                await s.commit()
+
+            # 1. Invalid skips rejected before READY; missing integrity metadata rejected.
+            async with session_scope(mgr.session_factory) as s:
+                for bad_target in (
+                    DatasetVersionStatus.CONVERTING,
+                    DatasetVersionStatus.PROFILING,
+                    DatasetVersionStatus.READY,
+                ):
+                    with pytest.raises(InvalidVersionStateTransitionError):
+                        await svc.transition_version_status(s, ctx_a, ds_a1_id, v1_id, bad_target)
+
+                await svc.transition_version_status(
+                    s, ctx_a, ds_a1_id, v1_id, DatasetVersionStatus.VALIDATING
+                )
+                await svc.transition_version_status(
+                    s, ctx_a, ds_a1_id, v1_id, DatasetVersionStatus.CONVERTING
+                )
+                await svc.transition_version_status(
+                    s, ctx_a, ds_a1_id, v1_id, DatasetVersionStatus.PROFILING
+                )
+                # Missing row_count / col_count / file_size_bytes must fail.
+                with pytest.raises(DatasetValidationError):
+                    await svc.transition_version_status(
+                        s,
+                        ctx_a,
+                        ds_a1_id,
+                        v1_id,
+                        DatasetVersionStatus.READY,
+                        updates=DatasetVersionProcessingUpdateInput(
+                            parquet_storage_key=f"workspaces/{ws_a}/datasets/{ds_a1_id}/v1/d.pq",
+                            sha256="c" * 64,
+                            file_size_bytes=100,
+                            row_count=10,
+                        ),
+                    )
+                # Full metadata promotes v1 to READY.
+                await svc.transition_version_status(
+                    s,
+                    ctx_a,
+                    ds_a1_id,
+                    v1_id,
+                    DatasetVersionStatus.READY,
+                    updates=DatasetVersionProcessingUpdateInput(
+                        parquet_storage_key=f"workspaces/{ws_a}/datasets/{ds_a1_id}/v1/d.pq",
+                        sha256="c" * 64,
+                        file_size_bytes=100,
+                        row_count=10,
+                        col_count=2,
+                    ),
+                )
+                # Transition v2 and v_b to READY as well; transition v_fail to FAILED.
+                for ctx_x, ds_x, vx, tag in (
+                    (ctx_a, ds_a1_id, v2_id, "v2"),
+                    (ctx_b, ds_b1_id, v_b_id, "vb"),
+                ):
+                    await svc.transition_version_status(
+                        s, ctx_x, ds_x, vx, DatasetVersionStatus.VALIDATING
+                    )
+                    await svc.transition_version_status(
+                        s, ctx_x, ds_x, vx, DatasetVersionStatus.CONVERTING
+                    )
+                    await svc.transition_version_status(
+                        s, ctx_x, ds_x, vx, DatasetVersionStatus.PROFILING
+                    )
+                    await svc.transition_version_status(
+                        s,
+                        ctx_x,
+                        ds_x,
+                        vx,
+                        DatasetVersionStatus.READY,
+                        updates=DatasetVersionProcessingUpdateInput(
+                            parquet_storage_key=f"workspaces/{ctx_x.workspace_id}/d/{ds_x}/{tag}.pq",
+                            sha256=("d" if tag == "v2" else "e") * 64,
+                            file_size_bytes=200,
+                            row_count=20,
+                            col_count=3,
+                        ),
+                    )
+                await svc.transition_version_status(
+                    s,
+                    ctx_a,
+                    ds_a1_id,
+                    v_fail_id,
+                    DatasetVersionStatus.FAILED,
+                    updates=DatasetVersionProcessingUpdateInput(error_code="PARSE_ERROR"),
+                )
+                await s.commit()
+
+            # 2. READY and FAILED versions are strictly immutable via service AND repository.
+            async with session_scope(mgr.session_factory) as s:
+                for target in (
+                    DatasetVersionStatus.UPLOADED,
+                    DatasetVersionStatus.VALIDATING,
+                    DatasetVersionStatus.CONVERTING,
+                    DatasetVersionStatus.PROFILING,
+                    DatasetVersionStatus.READY,
+                    DatasetVersionStatus.FAILED,
+                ):
+                    with pytest.raises(InvalidVersionStateTransitionError):
+                        await svc.transition_version_status(s, ctx_a, ds_a1_id, v1_id, target)
+                    with pytest.raises(InvalidVersionStateTransitionError):
+                        await svc.transition_version_status(s, ctx_a, ds_a1_id, v_fail_id, target)
+
+                ready_row = await repo.get_version(
+                    s, workspace_id=ws_a, dataset_id=ds_a1_id, version_id=v1_id
+                )
+                failed_row = await repo.get_version(
+                    s, workspace_id=ws_a, dataset_id=ds_a1_id, version_id=v_fail_id
+                )
+                assert ready_row is not None and failed_row is not None
+                with pytest.raises(InvalidVersionStateTransitionError):
+                    await repo.update_version_processing_state(
+                        s,
+                        ready_row,
+                        status=DatasetVersionStatus.PROFILING.value,
+                        error_code=None,
+                        parquet_storage_key=None,
+                        file_size_bytes=None,
+                        sha256="f" * 64,
+                        row_count=None,
+                        col_count=None,
+                        schema_json=None,
+                        profile_json=None,
+                        quality_report_json=None,
+                        quality_score=None,
+                    )
+                with pytest.raises(InvalidVersionStateTransitionError):
+                    await repo.update_version_processing_state(
+                        s,
+                        failed_row,
+                        status=DatasetVersionStatus.UPLOADED.value,
+                        error_code=None,
+                        parquet_storage_key=None,
+                        file_size_bytes=None,
+                        sha256=None,
+                        row_count=None,
+                        col_count=None,
+                        schema_json=None,
+                        profile_json=None,
+                        quality_report_json=None,
+                        quality_score=None,
+                    )
+                # Cannot promote FAILED, cross-dataset READY, or cross-workspace READY version.
+                with pytest.raises(DatasetValidationError):
+                    await svc.set_current_version(s, ctx_a, ds_a1_id, v_fail_id)
+                with pytest.raises(DatasetVersionNotFoundError):
+                    await svc.set_current_version(s, ctx_a, ds_a2_id, v1_id)
+                with pytest.raises(DatasetVersionNotFoundError):
+                    await svc.set_current_version(s, ctx_a, ds_a1_id, v_b_id)
+
+            # 3. Concurrent set_current_version() promoting two READY versions serializes cleanly.
+            async def promote(vid: UUID) -> UUID:
+                async with session_scope(mgr.session_factory) as s:
+                    ds = await svc.set_current_version(s, ctx_a, ds_a1_id, vid)
+                    chosen = ds.current_version_id
+                    await s.commit()
+                    assert chosen is not None
+                    return chosen
+
+            results = await asyncio.gather(promote(v1_id), promote(v2_id))
+            assert set(results).issubset({v1_id, v2_id})
+            async with session_scope(mgr.session_factory) as s:
+                final_ds = await svc.get_dataset(s, ctx_a, ds_a1_id)
+                assert final_ds.current_version_id in {v1_id, v2_id}
+
+            # 4. Transaction behavior after IntegrityError: repo/service NEVER auto-rollbacks;
+            #    caller must explicitly roll back before reusing the session.
+            async with mgr.session_factory() as s:
+                with pytest.raises(IntegrityError):
+                    await repo.create_version(
+                        s,
+                        dataset_id=ds_a1_id,
+                        workspace_id=ws_a,
+                        version_number=1,  # duplicate!
+                        parent_version_id=None,
+                        original_filename="dup.csv",
+                        file_format="csv",
+                        raw_storage_key=None,
+                        parquet_storage_key=None,
+                        file_size_bytes=None,
+                        sha256=None,
+                        row_count=None,
+                        col_count=None,
+                        status="uploaded",
+                        schema_json=None,
+                        profile_json=None,
+                        quality_report_json=None,
+                        quality_score=None,
+                        lineage_spec=None,
+                        now=v1.created_at,
+                    )
+                assert s.in_transaction()
+                with pytest.raises(PendingRollbackError):
+                    await repo.get_dataset(s, workspace_id=ws_a, dataset_id=ds_a1_id)
+                await s.rollback()
+                recovered = await repo.get_dataset(s, workspace_id=ws_a, dataset_id=ds_a1_id)
+                assert recovered is not None and recovered.id == ds_a1_id
         finally:
             await _cleanup_users(mgr, users)
             await mgr.dispose()
