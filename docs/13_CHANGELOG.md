@@ -6,6 +6,16 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.11.1]` — 2027-01-02 (TASK 1.11.1 — Documentation Reconciliation & Trusted Loader Limitations)
+
+> *Документационная ремедиация после независимого ревью TASK 1.11 (код, тесты, зависимости и конфигурации не изменялись).*
+
+### Исправлено и уточнено (Fixed / Clarified)
+- **`README.md`:** актуализированы строки `Текущая задача`, `Реализованные фундаменты` (добавлены Base Audit `docs/42` и DuckDB Spike `docs/43`, Option B), разделены уже реализованные фундаменты и ещё не реализованные возможности, обновлена строка Phase 1 (TASK 1.1–1.11.1, Phase 1 **не** закрыта, Phase 2 **не** начата).
+- **`docs/43_DUCKDB_SECURITY_FEASIBILITY_SPIKE.md`:** добавлены подразделы **`Trusted Loader Memory Characteristics`** (полная буферизация файла в `bytes` + Arrow-таблица, отсутствие ограничения памяти PyArrow через DuckDB `memory_limit`) и **`Filesystem Path Validation and TOCTOU Limitations`** (`O_NOFOLLOW` на финальном `open()` не заменяет descriptor-relative обход родителей; требования `openat`/`O_DIRECTORY`/`fstat()` и различия Linux/Windows), а также зафиксированы статусы `OD-008`, `OD-009`, `SEC-011`.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.11]` — 2027-01-02 (TASK 1.11 — DuckDB Security Feasibility Spike)
 
 > *Выполнен изолированный технический spike безопасности DuckDB (`ADR-007`) на `duckdb==2.0.1` + `pyarrow==27.0.0` (`Python 3.12.16`); экспериментально подтверждён Option B (trusted PyArrow load + Arrow registration + configuration lockdown).*
