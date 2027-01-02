@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4.0 remediation]` — 2027-01-02 (TASK 2.4.0 — Architecture Remediation & Unified Implementation Blueprint)
+
+> ***DESIGN-ONLY** ремедиация на baseline `bf1c983` (`TASK 2.4.0`). Код приложения, миграции БД, зависимости, lockfile, Docker и CI НЕ изменялись. Все решения `ING-DEC-01`–`ING-DEC-06` остаются `RECOMMENDED / PROPOSED` до явного утверждения Project Owner; `OD-006`, `OD-008` и `OD-014` остаются `OPEN`.*
+
+### Изменено и добавлено (Documentation Only)
+- **Создан [50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md](./50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md):** консолидация бывших `TASK 2.4.1`–`2.4.6` в **одну** мастер-задачу с 17 разделами, графом зависимостей, матрицами безопасности (`S-01`–`S-12`) и внедрения отказов (`F-01`–`F-12`), измеримыми quality gates (15 категорий, без mock-only проверок), планом безопасной раскатки/отката и требованиями к операционному runbook.
+- **Обновлён [47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md](./47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md):** детализированы `ING-DEC-01`–`ING-DEC-06` (включая точный учёт `infra/postgres/01_create_outbox_dispatcher_role.sql` — `GRANT UPDATE` на `dead_lettered_at`, запрет `UPDATE` на `max_attempts`, `JWT_SIGNING_KEY` вместо `JWT_SECRET_KEY`, математическую проверку таймаутов `ING-DEC-06`, защиту от бесконечных генераций `ingestion_generation_count`).
+- **Обновлён [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md):** добавлена полная спецификация HMAC-SHA256 (`claim` canonical signing + nonce replay `SET NX EX 60`, capability token format/claims/`kid`/`aud`/`scopes`/`exp`/skew/rotation, обязательная сетевая изоляция) и точные контракты всех 7 эндпоинтов `/internal/v1/ingestion/*`.
+- **Обновлён [49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md):** единый 3-уровневый протокол retry/`XACK` (PostgreSQL как единственный планировщик бизнес-повторов; Redis PEL только для crash recovery; полная таблица решений) и **одна** строгая стратегия orphan-артефактов (`dataset_ingestion_artifacts`, `FK ON DELETE SET NULL`, запрет удаления при совпадении `raw == parquet`).
+- **Обновлён `README.md`:** добавлена ссылка на `docs/50`, актуализирован статус ремедиации `TASK 2.4.0`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.4.0]` — 2027-01-02 (TASK 2.4.0 — Dataset Ingestion Pipeline Architecture & Integration Design)
 
 > ***DESIGN-ONLY** контрольная точка на принятом baseline `3c52e36` (`TASK 2.3.2`). Код приложения, миграции БД, зависимости, контракты и runtime-конфигурации НЕ изменялись. Решения `OD-006`, `OD-008` и `OD-014` остаются `OPEN`.*

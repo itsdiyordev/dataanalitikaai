@@ -1,132 +1,144 @@
-# Анализ отказов, идемпотентности и восстановления пайплайна инжестинга (TASK 2.4.0)
+# Единый протокол повторов, восстановления и управления orphan-артефактами (TASK 2.4.0 — Remediated)
 
 ## Autonomous AI Data Analyst Platform
 
 | Поле | Значение |
 |---|---|
 | **Документ** | `docs/49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md` |
-| **Задача** | `TASK 2.4.0 — Dataset Ingestion Pipeline Architecture & Integration Design` |
+| **Задача** | `TASK 2.4.0 — Architecture Remediation & Unified Implementation Blueprint` |
 | **Тип задачи** | **DESIGN-ONLY** (код, миграции и конфиги НЕ изменялись) |
-| **Статус** | `PROPOSED — AWAITING INDEPENDENT REVIEW & PROJECT OWNER APPROVAL` |
-| **Базовый коммит (`main`)** | `3c52e364fbf006896ba77ef1537e2d8803bdf51f` |
+| **Статус** | `REMEDIATED DESIGN — AWAITING INDEPENDENT REVIEW & PROJECT OWNER APPROVAL` |
+| **Базовый коммит (`main`)** | `bf1c9838ef6e0065d527454053bc440511f293a6` |
 
 ---
 
-## 1. Почему `at-least-once`, а не `exactly-once`
+## 1. Фундаментальный инвариант надёжности
 
-Пайплайн пересекает четыре независимых границы без распределённых транзакций (2PC):
-1. **PostgreSQL** (`dataset_versions`, `outbox_events`, `audit_events`)
-2. **Redis 8 Streams** (транспорт `ada:taskiq:stream`, PEL)
-3. **HTTP** (`taskiq_worker` ↔ `apps/api` Internal Ingestion API)
-4. **`StorageBackend`** (атомарное создание файлов через `os.link()`, будущий S3)
+Пайплайн работает со строго **`at-least-once`** семантикой (2PC между PG, Redis, HTTP и Storage невозможен).
 
-Следовательно, платформа **не** заявляет `exactly-once` доставку или выполнение. Гарантируется:
-- **`at-least-once` доставка** от `outbox_events` до `taskiq_worker` (существующий контракт TASK 1.7.1–1.7.4.1).
-- **Эффективная безопасность и консистентность состояния БД** за счёт: (a) уникального `idempotency_key` в `outbox_events`, (b) терминальности `READY`/`FAILED` (и целевого `processed`), (c) **UUID fencing-токена** (`ingestion_lease_owner`) на каждом обновлении состояния, (d) атомарного `os.link()` и фиксации `pending_parquet_storage_key` до публикации файла.
+**Главный инвариант (закрывает разрыв между тремя слоями повторов):**
+> **PostgreSQL — единственный планировщик бизнес-повторов.**
+> Redis PEL (`XAUTOCLAIM`) — **только** аварийный механизм восстановления при падении процесса воркера **до** `XACK`, а **не** таймер backoff.
+> Воркер **НИКОГДА** не делает `XACK` для нетерминальной версии, пока в PostgreSQL не подтверждён либо (а) терминальный исход, либо (б) durable `OutboxEvent` следующей генерации, либо (в) живая аренда другого воркера (страхуемая `Reaper`).
 
 ---
 
-## 2. Матрица сценариев отказа (все 10 обязательных сценариев)
+## 2. Единый 3-уровневый протокол повторов и `XACK`
 
-| № | Сценарий отказа | Механизм обнаружения | Состояние PG / Storage / Redis | Автоматическое восстановление и гарантии | Исход для пользователя / retryable |
-|---|---|---|---|---|---|
-| **1** | **Redis недоступен сразу после commit PG TX3** | `broker.kick()` возвращает `PUBLISH_CONNECTION_ERROR` / `AMBIGUOUS_FAILURE` | PG: `dataset_versions.status='uploaded'`, `outbox_events.published_at IS NULL`. Storage: raw-объект сохранён. Redis: события нет. | `outbox_dispatcher` вызывает `release_for_retry()` с экспоненциальным backoff + jitter. Когда Redis вернётся, событие будет опубликовано автоматически. **Потеря задачи невозможна.** | Временная задержка обработки (`status='uploaded'`). **Retryable.** |
-| **2** | **Падение `outbox_dispatcher` после `XADD`, до `mark_published()`** | Истекает `outbox_events.lease_expires_at` (`clock_timestamp()`). | PG: `published_at IS NULL`, старый lease. Redis: сообщение уже в stream. | Другой dispatcher заберёт строку и опубликует копию (с новым `transport_task_id`, но тем же `outbox_event_id`). Воркер делает `claim`: если задача уже завершена — `already_terminal` → `XACK`; если ещё выполняется — `lease_busy` (не перетирает!). | Прозрачно для пользователя (без дублей версии и без потери). **Retryable (безопасный дубль).** |
-| **3** | **Дублирующая доставка события** (повтор из outbox или `XAUTOCLAIM`) | `POST /attempts/claim` проверяет статус и активную аренду под `SELECT ... FOR UPDATE`. | PG: единственная строка `dataset_versions`. | Если `status` терминальный (`processed`/`ready`/`failed`) → `200 already_terminal` → `XACK`. Если `ingestion_lease_expires_at > clock_timestamp()` → `409 lease_busy` → воркер **не** скачивает файл и **не** трогает состояние (при этом логирует, а политику `XACK` vs retry определяет статус — см. раздел 3). | Без побочных эффектов. |
-| **4** | **Падение воркера во время чтения/конвертации CSV** | `heartbeat` прекращается → истекает `ingestion_lease_expires_at` (и `REDIS_PENDING_IDLE_TIMEOUT_MS`). | PG: `validating`/`converting`, `pending_parquet_storage_key IS NULL`. Локальный temp-файл на упавшем воркере пропадает (или чистится при старте ОС/контейнера). Storage: raw цел, Parquet не записан. | `XAUTOCLAIM` переназначает сообщение другому воркеру; новый `claim` увеличивает `ingestion_attempt_count`, выдаёт **новый** `lease_token`, запускает конвертацию заново (если не исчерпан `max_attempts`). При исчерпании — `status='failed'`, `error_code='ATTEMPT_LIMIT_EXCEEDED'`. | Автоповтор до `max_attempts`, затем явный `failed`. |
-| **5** | **Падение воркера после `PUT /parquet`, до `POST /complete`** | `heartbeat` прекращается → истекает `ingestion_lease_expires_at`. | PG: `pending_parquet_storage_key` уже записан, `parquet_storage_key IS NULL`, статус `converting`. Storage: валидный Parquet-файл уже опубликован атомарно. | **Вариант безопасной оптимизации:** при новом `claim` новый воркер видит `pending_parquet_storage_key` → `reaper` (или новый `claim`) **не** удаляет файл до проверки; новый воркер либо заново пишет новый UUID-ключ (а старый `pending_parquet_storage_key` очищается reaper'ом после смены токена/завершения), **либо** безопасно перепроверяет целостность и завершает без пересчёта. Проще и надёжнее для Phase 2: **старый `pending_parquet_storage_key` удаляется только после того, как `parquet_storage_key` установлен либо попытка терминально `failed`, с защитой от совпадения с `raw_storage_key`**. | Прозрачный повтор без потери и без утечки диска. |
-| **6** | **PostgreSQL недоступен во время перехода состояния** (`claim`/`heartbeat`/`status`/`complete`/`fail`) | HTTP `503`/таймаут/ошибка соединения. | PG: транзакция не закоммичена или исход `complete` неоднозначен. | 1) На `claim`: воркер **не** скачивает файл и **не** делает `XACK` (или даёт `XAUTOCLAIM` вернуть сообщение). 2) На `heartbeat`: если продлить lease не удалось до дедлайна безопасности (`remaining < margin`), воркер **немедленно отменяет** `tabular_processing` (self-fencing). 3) На `complete`: при сетевом сбое воркер делает ограниченный идемпотентный повтор `POST /complete` с тем же `lease_token` (если TX закоммитилась, сервер вернёт `200 already_terminal` / идемпотентный успех!). | Self-fencing при длительной недоступности PG; без порчи данных. |
-| **7** | **Storage недоступен при чтении raw или записи parquet** | `StorageError` → HTTP `503 STORAGE_READ_FAILED` / `STORAGE_WRITE_FAILED`. | PG: `pending_parquet_storage_key` мог быть записан до `put_object()`. Storage: неизвестно, успел ли `os.link()`. | Воркер вызывает `POST /fail` с `retryable=true`. Если `pending_parquet_storage_key` был выставлен, перед удалением/повтором `reaper` проверяет `storage.exists(key)` (при недоступности — **не** очищает ключ и оставляет на следующий цикл сверки!). Backoff + ограниченный повтор. | Transient retry → при стойкой недоступности `failed`. |
-| **8** | **Устаревший воркер пытается перезаписать более новую попытку** | Все мутации содержат `WHERE ingestion_lease_owner = :lease_token AND status NOT IN (...)`. | PG: `0 rows affected`. | Internal API возвращает `409 LEASE_LOST`. Устаревший воркер **немедленно прекращает** работу, удаляет свои локальные temp-файлы и **не** вызывает `delete_object()`. Артефакт и статус новой попытки полностью защищены. | Полностью безопасно (fenced). |
-| **9** | **Датасет или `dataset_version` удалены / недоступны** | `SELECT` в `claim` / `complete` возвращает `None` (`404`) или `dataset.status == 'deleted'`. | PG: строки нет (`ON DELETE CASCADE`) либо `deleted`. | Воркер фиксирует `skipped_terminal` (`not_found` / `deleted`), удаляет локальные temp-файлы и отправляет **`XACK`**, чтобы не зацикливать PEL. Reaper при удалении датасета обязан отдельно планировать удаление `raw_storage_key`, `parquet_storage_key` и `pending_parquet_storage_key` (не внутри PG-триггера!). | Безопасная остановка без бесконечных повторов. |
-| **10** | **Превышение таймаута выполнения / `SIGTERM`** | `asyncio.wait_for(..., timeout=processing_timeout_seconds)` или обработчик остановки Taskiq. | PG: статус `validating`/`converting`, аренда ещё жива. | Воркер прерывает обработку, удаляет temp-файлы, отправляет best-effort `POST /fail` (`PROCESSING_TIMEOUT` или `WORKER_SHUTDOWN`, `retryable=true`), с явным backoff. Если `POST /fail` не дошёл — истечёт lease и восстановит `XAUTOCLAIM`. | Retry до `max_attempts`, затем `failed` (`PROCESSING_TIMEOUT`). |
-
-### Дополнительные краевые случаи из реального кода репозитория
-- **Детерминированные ошибки данных пользователя (`CSV_MALFORMED_ROW`, `CSV_ENCODING_UNSUPPORTED`, `PARQUET_CORRUPT`, `DATASET_TOO_MANY_ROWS`, `DATASET_FILE_TOO_LARGE` и др.):** `retryable=false` → мгновенный переход в терминальный `failed` без бессмысленных повторов.
-- **Несовпадение `raw_sha256` при чтении из `StorageBackend`:** `open_read(..., expected_sha256=...)` фиксирует порчу/подмену файла → `RAW_INTEGRITY_MISMATCH`, `retryable=false` + критический лог/аудит (требует расследования оператора!).
-- **Неподтверждённый commit в `UploadService` TX3:** существующий `_verify_commit_outcome_after_exception()` гарантирует согласованность: благодаря вставке `OutboxEvent` в ту же TX3, **невозможно** получить закоммиченную `DatasetVersion` без `OutboxEvent` (или наоборот).
-
----
-
-## 3. Многоуровневая политика повторов и backoff
-
-В пайплайне **три независимых слоя повторов** — их интервалы обязаны быть согласованы математически!
-
-| Слой | Владелец | Текущие / предлагаемые параметры | Поведение при исчерпании |
+| Слой | Владелец | Роль | Параметры (baseline `ING-DEC-06`) |
 |---|---|---|---|
-| **Layer 1: Outbox → Redis** | `workers/outbox_dispatcher` (PostgreSQL) | `base=5s`, `max=900s`, `jitter=±20%`, `lease=60s`, `renew=15s` (существующие настройки). **Новое (`ING-DEC-04`):** `max_attempts=20`. | **Проблема сейчас:** повторяет вечно! **Предложение:** при `attempt_count >= max_attempts` ставить `dead_lettered_at = clock_timestamp()` + лог/алерт `outbox_event_dead_lettered`. |
-| **Layer 2: Redis PEL recovery** | `ReliableRedisStreamBroker` (`XAUTOCLAIM`) | `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` (5 мин), `recovery_interval=2s`, `lock_timeout=30s` (существующие). | **Критическое ограничение:** `worker_processing_timeout_seconds` (предложение: `180s`) **должен быть строго меньше** `REDIS_PENDING_IDLE_TIMEOUT_MS` (`300s`), иначе `XAUTOCLAIM` перехватит ещё работающую задачу! |
-| **Layer 3: Выполнение инжестинга** | `apps/api` (Internal API) + `taskiq_worker` | `ingestion_lease_ttl=60s`, `heartbeat_interval=15s` (`<= ttl/3`), `processing_timeout=180s`, `max_attempts=3` (для transient ошибок), backoff: `15s → 60s → 240s` (+ jitter ±20%). | Переход в терминальный `dataset_versions.status='failed'` с `error_code='ATTEMPT_LIMIT_EXCEEDED'` (либо последний transient-код) + запись `audit_events`. |
+| **Layer 1: Outbox → Redis** | `workers/outbox_dispatcher` | Доставка события в Redis Streams и задержка отложенных retry (`next_attempt_at`) | `base=5s`, `max=900s`, `jitter=±20%`, `lease=60s`, `renew=15s`, `max_attempts=20`, далее `dead_lettered_at` |
+| **Layer 2: Redis PEL** | `ReliableRedisStreamBroker` (`XAUTOCLAIM`) | Восстановление сообщения только если воркер упал до `XACK` | `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` (строго > `180s + 15s + 10s = 205s`), `recovery_interval=2s`, `lock_timeout=30s` |
+| **Layer 3: Выполнение инжестинга** | `apps/api` (Internal API + Reaper) + `taskiq_worker` | Ограничение попыток, backoff, fencing, перевод в `failed` и публикация новой генерации в `outbox_events` | `max_attempts=3`, `max_total_generations=10`, `lease_ttl=60s`, `heartbeat=15s`, `processing_timeout=180s`, backoff `15s → 60s → 240s` (±20%) |
 
-**Внимание по `XACK` при `lease_busy` / `backoff_active`:**
-- Если `POST /attempts/claim` вернул `409 lease_busy` (задача прямо сейчас выполняется другим живым воркером) — **не** запускать парсинг; отправить `XACK` только если активная аренда подтверждена **и** существует механизм `recovery_requeue` (если тот живой воркер умрёт, `reaper` перевыпустит новый `OutboxEvent` с `generation + 1`!). Если же `recovery_requeue` ещё не активен, не делать `XACK`, чтобы PEL (`XAUTOCLAIM`) сам вернул задачу через 5 минут. Это ключевая связка надёжности между `TASK 2.4.4` и `TASK 2.4.5`!
+### 2.1. Таблица решений: состояние, `XACK` и планирование следующей попытки
 
----
+| Ситуация / ответ Internal API | Кто планирует повтор | Что пишется в PG (`next_attempt_at` / `outbox_events`) | Действие воркера с Redis (`XACK`) |
+|---|---|---|---|
+| **`200 claimed` → `POST /complete` (`200 processed`)** | Никто (успех) | `status='processed'`, `parquet_*`, `artifact=committed`, audit | **`XACK`** |
+| **`200 claimed` → `POST /fail` (non-retryable / лимит исчерпан)** | Никто (терминал) | `status='failed'`, `error_code`, `staging→pending_delete`, audit | **`XACK`** |
+| **`200 claimed` → `POST /fail` (retryable, лимит НЕ исчерпан)** | **`apps/api` в той же TX** | `status='uploaded'`, `ingestion_next_attempt_at=T`, `generation+=1`, **INSERT `outbox_events(gen, next_attempt_at=T)`** | **`XACK`** *(безопасно: `gen` уже durable в PG!)* |
+| **`200 already_terminal`** (`processed`/`profiling`/`ready`/`failed`/`deleted`) | Никто | Без изменений | **`XACK`** |
+| **`409 LEASE_BUSY`** (другой живой воркер держит аренду) | **`Reaper`** (если живой воркер умрёт) + собственный PEL живого воркера | Без изменений (аренда активна) | **`XACK`** *(только при работающем `Reaper` в составе `TASK 2.4`; дубль не нужен в PEL!)* |
+| **`409 BACKOFF_ACTIVE`** (пришёл дубль при активном `ingestion_next_attempt_at > now`) | Уже запланирован в `outbox_events` | Сервер проверяет наличие неопубликованного `outbox_events` для `dataset_version_id`; если отсутствует — **атомарно вставляет** `gen+1` с `next_attempt_at=ingestion_next_attempt_at`! | **`XACK`** *(только после `retry_event_scheduled=true` в ответе!)* |
+| **`409 ATTEMPT_LIMIT_EXCEEDED`** | Никто (терминал) | `status='failed'`, `error_code='ATTEMPT_LIMIT_EXCEEDED'`, audit | **`XACK`** |
+| **`409 LEASE_LOST`** в ходе `heartbeat`/`status`/`parquet`/`complete`/`fail` | Новый владелец lease либо `Reaper` | Без перезаписи новой попытки; temp-файлы удалены | **`XACK`** |
+| **Сетевой сбой / `503` на `POST /attempts/claim`** | Redis PEL (`XAUTOCLAIM`) | Ничего (PG/API недоступны) | **НЕ `XACK`** *(остаётся в PEL!)* |
+| **Сетевой сбой / `503` на `POST /complete` или `POST /fail` после работы** | Ограниченный in-process retry (3x с тем же `lease_token`) → иначе `XAUTOCLAIM` / `Reaper` | Если `complete` успел закоммититься — повтор вернёт `200 idempotent_replay` | `XACK` только при `200`/`409 LEASE_LOST`; иначе **НЕ `XACK`** |
+| **Воркер упал / `SIGKILL` / `SIGTERM` без ответа от `/fail`** | Redis PEL (`XAUTOCLAIM` через `300s`) **И** PG `Reaper` (после `lease_ttl=60s` + grace) | `Reaper` проверяет `ingestion_lease_expires_at <= now` и создаёт `gen+1` (или `failed` при лимите) | Не отправлено (упал) |
+| **Битый JSON / poison message (`TransportEnvelopeV1` невалиден)** | Никто (невалидное сообщение) | Без изменений; warning без payload | **`XACK`** |
 
-## 4. Dead-Letter и ручное/операторское восстановление
+> [!TIP]
+> **Доказательство отсутствия «застрявших» версий:**
+> Каждая нетерминальная версия (`uploaded`, `validating`, `converting`) находится ровно в одном из 3 состояний:
+> 1. Есть неопубликованная (или ещё не обработанная) строка в `outbox_events` (`dead_lettered_at IS NULL`) → доставит `outbox_dispatcher`.
+> 2. Есть живая аренда (`ingestion_lease_expires_at > clock_timestamp()`) → завершит воркер или истечёт аренда.
+> 3. Нет живой аренды и нет активного события (например, потеря Redis AOF в окне 1 сек или dead-letter) → **подберёт `Reaper`** (создаст `recovery_requeue` с `generation + 1`, пока `ingestion_generation_count < max_total_generations`, иначе терминально `failed`!).
 
-1. **Уровень Outbox (`ING-DEC-04`):**
-   - Аддитивные колонки `max_attempts` (default `20`) и `dead_lettered_at` в `outbox_events`.
-   - `claim_batch()` исключает строки с `dead_lettered_at IS NOT NULL`.
-   - Постоянно невалидное сообщение (`UNSUPPORTED_EVENT_TYPE`, `PUBLISH_VALIDATION_ERROR`, `PUBLISH_SERIALIZATION_ERROR`) — детерминированный сбой; допустимо отправлять в dead-letter сразу или после малого числа попыток (отдельный счётчик в `TASK 2.4.2`).
-2. **Уровень `dataset_versions`:**
-   - При терминальном сбое `status = 'failed'`, `error_code` из allowlist, `ingestion_completed_at = clock_timestamp()`.
-   - Терминальная `dataset_version` **никогда** не переводится обратно в `uploaded`/`validating` (инвариант неизменяемости `TASK 2.1`).
-   - Повтор пользователем или оператором после временного инфраструктурного сбоя выполняется либо созданием **новой** версии датасета (с тем же raw-файлом при необходимости), либо отдельной будущей операцией «retry ingestion», явно утверждённой Product Owner (в Phase 2 MVP достаточно безопасного повторного upload / операторского `recovery_requeue` до перехода в `failed`).
-3. **Malformed JSON / poison message в Redis Stream:**
-   - Если `TransportEnvelopeV1.model_validate()` падает (нечитаемый/поддельный payload) — логировать безопасный warning (без содержимого payload!) и делать `XACK`, чтобы poison message не блокировал consumer group бесконечно.
-
----
-
-## 5. Стратегия очистки orphan Parquet-артефактов
-
-По аналогии с проверенным механизмом `pending_object_key` из `TASK 2.2` (`upload_service.py`):
-
-1. **До** вызова `StorageBackend.put_object(parquet_key)` в `PUT /attempts/{id}/parquet` короткая committed TX записывает `pending_parquet_storage_key = parquet_key` на строку `dataset_versions` (строго под `ingestion_lease_owner = lease_token`).
-2. **Защита от потери ссылки при повторе:** если в `dataset_versions` уже стоит старый `pending_parquet_storage_key` (предыдущий воркер упал после `PUT /parquet`, до `complete`), перезаписывать колонку **напрямую запрещено** — это потеряло бы ссылку на старый orphan-объект. Приоритетное правило для `TASK 2.4.3`:
-   - либо **предварительно удалить старый объект** (проверив, что он не равен `raw_storage_key` и `parquet_storage_key`) и лишь после подтверждения `delete_object()` записать новый `pending_parquet_storage_key`;
-   - либо (альтернатива для `TASK 2.4.1`) вести лёгкую таблицу `dataset_ingestion_artifacts` для истории всех staged UUID-ключей до их очистки reaper'ом.
-   - Если `delete_object()` для старого ключа падает, новый `PUT /parquet` возвращает `503 STORAGE_WRITE_FAILED` (`retryable=true`), не теряя ссылку.
-3. В `POST /attempts/{id}/complete` в одной TX:
-   - `parquet_storage_key = pending_parquet_storage_key`
-   - `pending_parquet_storage_key = NULL`
-   - запись `parquet_sha256`, `parquet_file_size_bytes`, `row_count`, `col_count`, `schema_json`, `parser_*`, `status`.
-4. **Инвариант безопасности очистки (`reaper`):**
-   - Удалять объект `K` разрешено **ТОЛЬКО** если одновременно выполнено:
-     1. Нет активной аренды (`ingestion_lease_expires_at IS NULL OR ingestion_lease_expires_at <= clock_timestamp()`).
-     2. `K` **не** равен ни одному `dataset_versions.raw_storage_key`.
-     3. `K` **не** равен ни одному `dataset_versions.parquet_storage_key`.
-     4. Если объект `K` был из `pending_parquet_storage_key` — строка заблокирована `FOR UPDATE`.
-   - При ошибке `StorageBackend.delete_object()` ключ **сохраняется** в `pending_parquet_storage_key` для повторной попытки очистки.
-   - Временные файлы `StorageBackend` и локальные temp-файлы воркера чистятся существующим `cleanup_stale_temp_files()` (с межпроцессной блокировкой `TASK 1.6.1`) и `finally` внутри воркера.
+**Небольшое уточнение к `OutboxProducer` (`TASK 2.4`):** чтобы `POST /fail` мог поставить отложенный retry с `next_attempt_at` в будущем, `OutboxEventEnvelope` / `OutboxProducer.append_event()` получает **опциональное** поле `available_at: datetime | None = None` (по умолчанию `created_at` — полная обратная совместимость со всеми существующими вызывателями!).
 
 ---
 
-## 6. Восстановление после перезапуска каждого сервиса
+## 3. Единственная выбранная стратегия orphan Parquet-артефактов
 
-| Перезапущенный сервис | Что происходит и что восстанавливается автоматически |
-|---|---|
-| **PostgreSQL** | `apps/api`, `outbox_dispatcher` переподключаются пулами; активные воркеры не теряют данные (self-fencing при потере heartbeat); после восстановления PG dispatcher продолжает опрос `outbox_events`. |
-| **Redis** | AOF `appendfsync everysec` восстанавливает stream и PEL. В худшем случае потери последнего 1 сек записей — `outbox_events` со статусом `published_at IS NOT NULL` может потерять **необработанное** сообщение → **компенсация в `reaper` (`TASK 2.4.5`)**: находить `dataset_versions` со статусом `'uploaded'` старше порога (например, 5 мин) и без активной аренды и перепостанавливать `OutboxEvent` с `generation + 1`! *(Крайне важное дополнение надёжности!)* |
-| **`outbox_dispatcher`** | `SIGTERM` останавливает новые `claim_batch()`. Незавершённые lease истекают через `60s`, затем перехватываются новым экземпляром. |
-| **`taskiq_worker`** | `SIGTERM` останавливает приём новых задач, текущая пытается сделать `POST /fail (WORKER_SHUTDOWN)` и удалить temp-файлы; иначе lease истечёт и `XAUTOCLAIM` переназначит сообщение. |
-| **`apps/api`** | Все транзакции короткие; состояние хранится в PG и `StorageBackend`. При перезапуске в момент `PUT /parquet` срабатывает `pending_parquet_storage_key` сверка. |
+Вместо двух альтернатив для `TASK 2.4` выбирается **одна** строгая стратегия: **таблица `dataset_ingestion_artifacts`**.
+
+### 3.1. Обоснование (почему НЕ одна колонка `pending_parquet_storage_key`)
+При одной колонке падение воркера №1 после `PUT /parquet` (`K1`) с последующим сбоем `StorageBackend.delete_object(K1)` блокирует попытку №2 (воркер №2 не может записать `K2`, не потеряв единственную ссылку на `K1`).
+
+### 3.2. Схема `dataset_ingestion_artifacts` (миграция `0011`)
+
+| Колонка | Тип | Ограничения / смысл |
+|---|---|---|
+| `id` | `UUID` PK | Идентификатор артефакта |
+| `dataset_version_id` | `UUID` **NULL** | `FK -> dataset_versions.id ON DELETE SET NULL` *(сохраняет ключ для очистки даже после hard delete датасета!)* |
+| `workspace_id` | `UUID` NOT NULL | Логический скоуп (без `CASCADE`, чтобы ключ не пропал) |
+| `storage_key` | `VARCHAR(512)` UNIQUE NOT NULL | Непрозрачный UUID-ключ `StorageObjectKey` |
+| `artifact_kind` | `VARCHAR(32)` NOT NULL | `CHECK IN ('parquet_normalized')` |
+| `attempt_lease_token` | `UUID` NOT NULL | Fencing-токен создавшей попытки |
+| `status` | `VARCHAR(32)` NOT NULL | `CHECK IN ('staging','committed','pending_delete','deleted')` |
+| `sha256` | `VARCHAR(64)` NULL | Hex64 (заполняется после успешного `put_object`) |
+| `size_bytes` | `BIGINT` NULL | `>= 0` (заполняется после успешного `put_object`) |
+| `delete_attempt_count` | `INTEGER` NOT NULL DEFAULT `0` | Счётчик попыток очистки reaper'ом |
+| `last_error_code` | `VARCHAR(64)` NULL | Код последней ошибки удаления |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` NOT NULL | `clock_timestamp()` / `now()` |
+
+**Индексы:** `ix_ingestion_artifacts_cleanup` на `(status, updated_at) WHERE status IN ('staging', 'pending_delete')`, `ix_ingestion_artifacts_version` на `(dataset_version_id, status)`.
+
+### 3.3. Поведение для всех 9 граничных случаев
+
+| Сценарий | Последовательность TX и Storage | Результат |
+|---|---|---|
+| **Падение воркера до `put_object`** | TX A записала `K1 (staging)`. Процесс упал до `os.link()`. | При истечении lease `Reaper` переводит `K1 → pending_delete`, вызывает `storage.exists(K1)` (`False`) → `K1 = deleted`. |
+| **Падение воркера после `put_object`** | `K1` уже в Storage (`staging`). TX B не успела или прошла. | Новый воркер пишет **новый** `K2 (staging)` (ссылка на `K1` не теряется!). При `complete` (`K2`) строка `K1` автоматически переводится в `pending_delete` и чистится reaper'ом. |
+| **Падение воркера до `POST /complete`** | То же — `K1` сохраняется как `staging` до завершения попытки №2 или `failed`. | Никакой потери ссылки и никакой блокировки повторов. |
+| **Истечение lease** | `Reaper` находит просроченные `staging`-артефакты (чей `dataset_versions.ingestion_lease_owner != attempt_lease_token` либо аренда истекла) и переводит в `pending_delete`. | Безопасная асинхронная очистка. |
+| **Новая попытка воркера** | Создаёт свой UUID `K2`, никогда не перезаписывает строку `K1`. | Полная изоляция попыток. |
+| **Сбой Storage при очистке** | `delete_object(K1)` падает → `Reaper` оставляет `status='pending_delete'`, увеличивает `delete_attempt_count`, пишет `last_error_code`. | Повтор на следующем цикле очистки. |
+| **Удаление датасета (`soft` или `hard`)** | В **той же TX** удаления: `raw_storage_key`, `parquet_storage_key` (дедуплицированные!) и все `staging`/`committed` строки `dataset_ingestion_artifacts` ставятся в `pending_delete` (`dataset_version_id` становится `NULL` при `ON DELETE SET NULL`). | **Ни один** файл не теряется при `CASCADE DELETE`. |
+| **Общий ключ raw/Parquet (`ING-DEC-03`)** | Перед `delete_object(K)` `Reaper` проверяет `NOT EXISTS (SELECT 1 FROM dataset_versions WHERE raw_storage_key = K OR parquet_storage_key = K)` и `NOT EXISTS (... dataset_ingestion_artifacts WHERE storage_key = K AND status IN ('staging','committed'))`. | Общий объект **никогда** не удаляется преждевременно и удаляется ровно один раз при удалении версии. |
+| **Устаревший воркер пытается удалить артефакт** | У воркера **нет** `DELETE`-эндпоинта и **нет** FS-доступа! Удаление выполняет **только** `Reaper` по состоянию PG. | Архитектурно невозможно удалить файл новой попытки. |
 
 ---
 
-## 7. Карта владения транзакциями (Transaction Ownership Map)
+## 4. Матрица 10 обязательных сценариев отказа
 
-| Операция | Владелец TX | Какие блокировки берутся | Внешний I/O внутри TX? | Ожидаемая длительность |
+| № | Сценарий | Обнаружение | Восстановление | Потеря / дубль? |
 |---|---|---|---|---|
-| **Upload Stage 3 (`TX3`)** | `DatasetUploadService` | `SELECT ... FOR UPDATE` на `upload_idempotency_keys` и `datasets`; `INSERT` `dataset_versions` + `outbox_events` (+ опц. `audit_events`) | **НЕТ** (`put_object` завершён до TX3) | < 20 мс |
-| **Outbox `claim_batch` / `renew_lease` / `mark_published` / `release_for_retry`** | `OutboxClaimRepository` (`ada_outbox_dispatcher`) | `FOR UPDATE SKIP LOCKED` на `outbox_events` | **НЕТ** (`broker.kick` строго вне TX) | < 20 мс |
-| **Internal `POST /attempts/claim`** | `apps/api` Ingestion Service | `SELECT ... FOR UPDATE` на `dataset_versions` (проверка `datasets.status != 'deleted'`) | **НЕТ** | < 15 мс |
-| **Internal `POST /attempts/{id}/heartbeat`** | `apps/api` Ingestion Service | Точечный `UPDATE ... WHERE ingestion_lease_owner = :token` | **НЕТ** | < 10 мс |
-| **Internal `GET /attempts/{id}/raw`** | `apps/api` Ingestion Service | Короткая read-only проверка `lease_token` и получение `raw_storage_key` **до** стриминга | `open_read()` **строго вне TX** | TX < 10 мс; stream до нескольких сек |
-| **Internal `POST /attempts/{id}/status`** | `apps/api` Ingestion Service | `SELECT ... FOR UPDATE` на `dataset_versions` | **НЕТ** | < 10 мс |
-| **Internal `PUT /attempts/{id}/parquet`** | `apps/api` Ingestion Service | **TX A:** проверка `lease_token` + запись `pending_parquet_storage_key` → commit. **Вне TX:** streaming `put_object()`. **TX B:** сверка `lease_token` и SHA-256 (если lease потерян — **не** затираем новую попытку, ключ остаётся на reaper). | `put_object()` **строго вне TX** | TX A/B < 15 мс |
-| **Internal `POST /attempts/{id}/complete`** | `apps/api` Ingestion Service | `SELECT ... FOR UPDATE` на `dataset_versions`, переход статуса, очистка lease и `pending_parquet_storage_key`, `AuditService.record_event()` | **НЕТ** | < 20 мс |
-| **Internal `POST /attempts/{id}/fail`** | `apps/api` Ingestion Service | `SELECT ... FOR UPDATE` на `dataset_versions`, `attempt_count` vs `max_attempts`, backoff или `failed` + `AuditService.record_event()` | **НЕТ** | < 20 мс |
-| **Reaper (`reconcile` / orphan cleanup / stuck `uploaded` requeue)** | `apps/api` (фоновый cron/runner в `TASK 2.4.5`) | `SELECT ... FOR UPDATE SKIP LOCKED` по одной строке `dataset_versions`, проверка ref-инварианта | `storage.delete_object()` **вне** длинной TX (с повторной проверкой перед очисткой колонки) | TX < 20 мс на строку |
+| **1** | **Redis недоступен после PG TX3** | `broker.kick()` → `AMBIGUOUS_FAILURE` | `outbox_dispatcher` повторяет с backoff `5s..900s` (до `max_attempts=20`, затем `dead_lettered_at`). | Нет |
+| **2** | **Падение dispatcher после `XADD`, до `mark_published`** | Истекает `outbox_events.lease_expires_at` | Повторная публикация с тем же `outbox_event_id`; дубль гасится `already_terminal`/`lease_busy`. | Нет |
+| **3** | **Дублирующая доставка события** | `POST /attempts/claim` под `FOR UPDATE` | Таблица 2.1 (`already_terminal`, `lease_busy`, `backoff_active` → `XACK`). | Нет |
+| **4** | **Падение воркера во время CSV** | Нет `heartbeat` → истекает `lease_ttl=60s` | `Reaper` (`recovery_requeue`) **и** `XAUTOCLAIM` (`300s`); новый `lease_token`, `attempt+1`. | Нет |
+| **5** | **Падение воркера после `PUT /parquet`, до `complete`** | Нет `heartbeat` → истекает `lease_ttl=60s` | `K1` остаётся в `dataset_ingestion_artifacts`; новая попытка пишет `K2`; `K1 → pending_delete`. | Нет |
+| **6** | **PG недоступен при переходе состояния** | HTTP `503`/timeout | На `claim`: не `XACK`; на `heartbeat`: self-fencing (отмена парсера до истечения lease); на `complete`: повтор с тем же токеном (`idempotent_replay`). | Нет |
+| **7** | **Storage недоступен при чтении/записи** | `503 STORAGE_READ_FAILED` / `STORAGE_WRITE_FAILED` | `POST /fail (retryable=true)` → PG retry `OutboxEvent` с backoff; `pending_delete` ждёт возврата Storage. | Нет |
+| **8** | **Устаревший воркер перезаписывает новую попытку** | `WHERE ingestion_lease_owner = :token` → 0 rows | `409 LEASE_LOST`; воркер чистит только свой temp-файл и делает `XACK`. | Нет |
+| **9** | **Датасет/версия удалены или недоступны** | `404` или `datasets.status == 'deleted'` | `already_terminal` → `XACK`; `Reaper` удаляет ключи через `pending_delete`. | Нет |
+| **10** | **Таймаут выполнения (`180s`) / `SIGTERM`** | `asyncio.wait_for` / shutdown handler | Очистка temp-файлов, best-effort `POST /fail (PROCESSING_TIMEOUT / WORKER_SHUTDOWN, retryable=true)` + `XACK`; иначе истечение lease + `Reaper`/`XAUTOCLAIM`. | Нет |
 
-**Инвариант:** ни одна база данных **не** удерживает открытую транзакцию или строчную блокировку во время стриминга файла, работы `pyarrow`, ожидания Redis или HTTP-запроса.
+---
+
+## 5. Карта владения транзакциями
+
+| Операция | Владелец TX | Блокировки | Внешний I/O внутри TX | Длительность |
+|---|---|---|---|---|
+| **Upload Stage 3 (`TX3`)** | `DatasetUploadService` | `FOR UPDATE` на `upload_idempotency_keys`, `datasets`; `INSERT` `dataset_versions` + `outbox_events` | **НЕТ** | < 20 мс |
+| **Outbox dispatcher ops** | `OutboxClaimRepository` | `FOR UPDATE SKIP LOCKED` на `outbox_events` | **НЕТ** | < 20 мс |
+| **Internal `claim`** | Ingestion Service | `FOR UPDATE` на `dataset_versions` | **НЕТ** | < 15 мс |
+| **Internal `heartbeat`** | Ingestion Service | Точечный `UPDATE` по `ingestion_lease_owner` | **НЕТ** | < 10 мс |
+| **Internal `raw`** | Ingestion Service | Короткий read-check до стриминга | `open_read()` **вне TX** | TX < 10 мс |
+| **Internal `status`** | Ingestion Service | `FOR UPDATE` на `dataset_versions` | **НЕТ** | < 10 мс |
+| **Internal `parquet`** | Ingestion Service | TX A (`INSERT staging`); TX B (`sha256`/`size` или `pending_delete`) | `put_object()` **вне TX** | TX A/B < 15 мс |
+| **Internal `complete`** | Ingestion Service | `FOR UPDATE` на `dataset_versions` + update `dataset_ingestion_artifacts` + `AuditService` | **НЕТ** | < 25 мс |
+| **Internal `fail`** | Ingestion Service | `FOR UPDATE` на `dataset_versions` + `staging→pending_delete` + `OutboxProducer` (retry) / `AuditService` (terminal) | **НЕТ** | < 25 мс |
+| **Reaper (leases, stuck `uploaded`, `pending_delete`)** | `apps/api` Reaper | `FOR UPDATE SKIP LOCKED` по 1 строке | `delete_object()` **вне TX** | TX < 20 мс |
+
+---
+
+## 6. Восстановление после рестартов
+
+- **PostgreSQL:** пулы переподключаются; воркеры выполняют self-fencing при потере `heartbeat`; dispatcher возобновляет опрос.
+- **Redis (AOF `everysec`):** в худшем случае потери последних 1 сек сообщений `Reaper` находит `dataset_versions` со `status='uploaded'`, без активной аренды и без неопубликованного `outbox_events` старше порога (например, 5 мин), и ставит `recovery_requeue` (`generation + 1`).
+- **`outbox_dispatcher`:** `SIGTERM` останавливает новые batch; незавершённые lease истекают за `60s`.
+- **`taskiq_worker`:** `SIGTERM` запускает graceful drain (`15s`), best-effort `POST /fail(WORKER_SHUTDOWN)` и очистку temp-файлов; иначе `Reaper`/`XAUTOCLAIM`.
+- **`apps/api`:** все TX короткие; прерванный `PUT /parquet` восстанавливается через `dataset_ingestion_artifacts`.
