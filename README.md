@@ -1,6 +1,6 @@
 # Autonomous AI Data Analyst Platform
 
-> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.7.5.1 — CI Workflow Security & Validation)`
+> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.8 — Authentication Foundation)`
 >
 > Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, транспортная проба `platform.transport_probe`) и конфигурация **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5; на GitHub-hosted runner еще не запускалась). Бизнес-обработчики, DLQ, Upload API, Auth, DuckDB, ECharts и S3-адаптер **не** реализованы.
 
@@ -85,6 +85,7 @@
 | 37 | [docs/37_REDIS_PUBLISH_OUTCOME_SEMANTICS.md](./docs/37_REDIS_PUBLISH_OUTCOME_SEMANTICS.md) | Консервативная классификация исходов Redis (`DEFINITE` vs `AMBIGUOUS`), `AsyncRetry(0)`, `CancelledError` |
 | 38 | [docs/38_LINUX_CI_AND_AUTOMATED_TESTING.md](./docs/38_LINUX_CI_AND_AUTOMATED_TESTING.md) | Linux CI foundation (`.github/workflows/ci.yml`), pinned actions, изоляция сред, E2E, `SIGTERM`, branch protection |
 | 39 | [docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md](./docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md) | Аудит `actionlint v1.7.12` / `ShellCheck v0.12.0`, YAML 1.2, `compose.ci.yml`, security hardening |
+| 40 | [docs/40_AUTHENTICATION_FOUNDATION.md](./docs/40_AUTHENTICATION_FOUNDATION.md) | Фундамент аутентификации (`BCM-01`, `OD-002`): Argon2id, JWT, refresh rotation, replay, CSRF, rate limit |
 | Dev | [CONTRIBUTING.md](./CONTRIBUTING.md) | Правила именования, веток, коммитов, секретов, тестирования |
 | ADR | [docs/architecture/adr/ADR-001-mvp-scope.md](./docs/architecture/adr/ADR-001-mvp-scope.md) | 8 ADR: **6 ACCEPTED**, **2 ACCEPTED (PARTIAL SCOPE)** — `OD-006` и `OD-008` остаются `OPEN` |
 | Диаграммы | [docs/architecture/diagrams/01_c4_system_context.md](./docs/architecture/diagrams/01_c4_system_context.md) | 8 Mermaid-диаграмм (C4, Backend, Data Flow, AI Sequence, Outbox, Security, Deployment) |

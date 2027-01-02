@@ -25,6 +25,8 @@ def test_docs_exposed_in_development_and_hidden_in_production() -> None:
             _env_file=None,
             APP_ENV=AppEnv.PRODUCTION,
             API_CORS_ORIGINS="https://app.example.com",
+            JWT_SIGNING_KEY="p" * 40,
+            AUTH_COOKIE_SECURE=True,
         )
     )
     with TestClient(prod_app) as client:

@@ -16,6 +16,9 @@ from autonomous_data_analyst.bootstrap.middleware import RequestContextMiddlewar
 from autonomous_data_analyst.infrastructure.database.engine import DatabaseManager
 from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import create_storage_backend
+from autonomous_data_analyst.modules.identity import router as auth_router
+from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
+from autonomous_data_analyst.modules.identity.tokens import JWTService
 
 API_V1_PREFIX = "/api/v1"
 
@@ -25,10 +28,11 @@ logger = logging.getLogger("autonomous_data_analyst.lifecycle")
 def register_api_routers(app: FastAPI) -> None:
     """Register versioned API routers.
 
-    Domain module routers (identity, workspaces, datasets, analyses, artifacts,
-    audit, settings) will be attached here in subsequent implementation tasks.
+    Domain module routers (workspaces, datasets, analyses, artifacts, audit,
+    settings) will be attached here in subsequent implementation tasks.
     """
     api_v1_router = APIRouter(prefix=API_V1_PREFIX)
+    api_v1_router.include_router(auth_router)
     app.include_router(api_v1_router)
 
 
@@ -92,6 +96,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db_manager = None
     app.state.redis_manager = None
     app.state.storage_backend = create_storage_backend(resolved_settings)
+    app.state.password_hasher = Argon2idPasswordHasher.from_settings(resolved_settings)
+    app.state.jwt_service = (
+        JWTService.from_settings(resolved_settings)
+        if resolved_settings.jwt_signing_key is not None
+        else None
+    )
 
     # Middleware runs in reverse order of registration: RequestContextMiddleware
     # is added last so it wraps CORS and every route with a trace ID and timing.
@@ -104,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Authorization",
             "Content-Type",
             "Idempotency-Key",
+            resolved_settings.auth_csrf_header_name,
             resolved_settings.trace_id_header,
         ],
         expose_headers=[resolved_settings.trace_id_header],

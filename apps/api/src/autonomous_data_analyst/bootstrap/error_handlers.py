@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from autonomous_data_analyst.bootstrap.logging import get_trace_id
+from autonomous_data_analyst.modules.identity.errors import AuthError
 
 logger = logging.getLogger("autonomous_data_analyst.errors")
 
@@ -90,7 +91,20 @@ def _sanitize_validation_errors(exc: RequestValidationError) -> list[dict[str, A
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    """Register standardized handlers for validation, HTTP, and unexpected exceptions."""
+    """Register standardized handlers for domain, validation, HTTP, and unexpected exceptions."""
+
+    @app.exception_handler(AuthError)
+    async def auth_exception_handler(
+        request: Request,
+        exc: AuthError,
+    ) -> JSONResponse:
+        return _build_error_response(
+            request=request,
+            status_code=exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            retryable=exc.retryable,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(

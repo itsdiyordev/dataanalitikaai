@@ -6,6 +6,20 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.8]` — 2027-01-02 (TASK 1.8 — Authentication Foundation)
+
+> *Реализован фундамент аутентификации (`BCM-01`, `OD-002` / `ADR-002`) в `apps/api/src/autonomous_data_analyst/modules/identity/` с миграцией `0002_create_identity_auth_tables`.*
+
+### Добавлено (Added)
+- **Зависимости (`apps/api`):** `argon2-cffi==25.1.0`, `pyjwt==2.15.1`, `email-validator==2.4.0`.
+- **База данных:** ORM `User` (`users`) и `RefreshToken` (`refresh_tokens`), миграция `0002_create_identity_auth_tables` (цепочка от `0001_create_outbox_events`, обратима без затрагивания `outbox_events`).
+- **Модуль `identity`:** `Argon2idPasswordHasher` (19 MiB / t=2 / p=1, NFKC, 15..256, `asyncio.to_thread`, dummy verify), `JWTService` (`HS256`, строгие claims, 10 мин TTL), атомарная ротация refresh-токенов (`FOR UPDATE`, SHA-256, replay detection с отзывом семьи), HttpOnly refresh + server-bound CSRF + Origin check, Redis rate limiting (Lua, SHA-256 ключи), `get_current_user` dependency.
+- **Эндпоинты:** `POST /api/v1/auth/{register,login,refresh,logout}`, `GET /api/v1/auth/me`.
+- **Тесты:** `tests/unit/test_auth_unit.py` + `tests/integration/test_auth_integration.py` (реальные PG 18.7 + Redis 8.12.2, включая конкурентный refresh и replay).
+- **Документация:** [40_AUTHENTICATION_FOUNDATION.md](./40_AUTHENTICATION_FOUNDATION.md), обновлены `apps/api/.env.example` и `README.md`.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.7.5.1]` — 2027-01-01 (TASK 1.7.5.1 — GitHub Actions Workflow Validation & Security Hardening)
 
 > *Аудит `.github/workflows/ci.yml` официальными `actionlint v1.7.12` и `ShellCheck v0.12.0` (с проверкой SHA-256), YAML 1.2 валидация и изоляция CI Compose.*

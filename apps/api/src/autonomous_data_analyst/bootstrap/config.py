@@ -96,6 +96,151 @@ class Settings(BaseSettings):
         default=3.0, alias="REDIS_HEALTHCHECK_TIMEOUT_SECONDS", gt=0, le=30
     )
 
+    # Authentication foundation configuration (TASK 1.8, OD-002 / ADR-002)
+    jwt_signing_key: SecretStr | None = Field(default=None, alias="JWT_SIGNING_KEY")
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = Field(
+        default="HS256", alias="JWT_ALGORITHM"
+    )
+    jwt_issuer: str = Field(
+        default="https://api.autonomous-analyst.local",
+        alias="JWT_ISSUER",
+        min_length=1,
+        max_length=255,
+    )
+    jwt_audience: str = Field(
+        default="autonomous-analyst-api",
+        alias="JWT_AUDIENCE",
+        min_length=1,
+        max_length=255,
+    )
+    jwt_access_ttl_seconds: int = Field(
+        default=600,
+        alias="JWT_ACCESS_TTL_SECONDS",
+        ge=60,
+        le=3600,
+    )
+    refresh_token_idle_ttl_seconds: int = Field(
+        default=604_800,  # 7 days
+        alias="REFRESH_TOKEN_IDLE_TTL_SECONDS",
+        ge=300,
+        le=2_592_000,
+    )
+    refresh_token_absolute_ttl_seconds: int = Field(
+        default=2_592_000,  # 30 days
+        alias="REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS",
+        ge=300,
+        le=7_776_000,
+    )
+    auth_cookie_secure: bool = Field(default=False, alias="AUTH_COOKIE_SECURE")
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = Field(
+        default="lax", alias="AUTH_COOKIE_SAMESITE"
+    )
+    auth_cookie_path: str = Field(
+        default="/api/v1/auth",
+        alias="AUTH_COOKIE_PATH",
+        min_length=1,
+        max_length=128,
+    )
+    auth_refresh_cookie_name: str = Field(
+        default="ada_refresh_token",
+        alias="AUTH_REFRESH_COOKIE_NAME",
+        min_length=1,
+        max_length=64,
+    )
+    auth_csrf_cookie_name: str = Field(
+        default="ada_csrf_token",
+        alias="AUTH_CSRF_COOKIE_NAME",
+        min_length=1,
+        max_length=64,
+    )
+    auth_csrf_header_name: str = Field(
+        default="X-CSRF-Token",
+        alias="AUTH_CSRF_HEADER_NAME",
+        min_length=1,
+        max_length=64,
+    )
+    auth_require_origin_header: bool = Field(default=True, alias="AUTH_REQUIRE_ORIGIN_HEADER")
+    auth_argon2_memory_cost_kib: int = Field(
+        default=19_456,  # OWASP minimum 19 MiB
+        alias="AUTH_ARGON2_MEMORY_COST_KIB",
+        ge=19_456,
+        le=262_144,
+    )
+    auth_argon2_time_cost: int = Field(
+        default=2,
+        alias="AUTH_ARGON2_TIME_COST",
+        ge=2,
+        le=10,
+    )
+    auth_argon2_parallelism: int = Field(
+        default=1,
+        alias="AUTH_ARGON2_PARALLELISM",
+        ge=1,
+        le=8,
+    )
+    auth_password_min_length: int = Field(
+        default=15,
+        alias="AUTH_PASSWORD_MIN_LENGTH",
+        ge=15,
+        le=128,
+    )
+    auth_password_max_length: int = Field(
+        default=256,
+        alias="AUTH_PASSWORD_MAX_LENGTH",
+        ge=64,
+        le=1024,
+    )
+    auth_rate_limit_window_seconds: int = Field(
+        default=300,
+        alias="AUTH_RATE_LIMIT_WINDOW_SECONDS",
+        ge=30,
+        le=3600,
+    )
+    auth_login_rate_limit_per_ip: int = Field(
+        default=20,
+        alias="AUTH_LOGIN_RATE_LIMIT_PER_IP",
+        ge=1,
+        le=1000,
+    )
+    auth_login_rate_limit_per_account: int = Field(
+        default=10,
+        alias="AUTH_LOGIN_RATE_LIMIT_PER_ACCOUNT",
+        ge=1,
+        le=1000,
+    )
+    auth_register_rate_limit_per_ip: int = Field(
+        default=10,
+        alias="AUTH_REGISTER_RATE_LIMIT_PER_IP",
+        ge=1,
+        le=1000,
+    )
+    auth_rate_limit_fail_closed: bool | None = Field(
+        default=None, alias="AUTH_RATE_LIMIT_FAIL_CLOSED"
+    )
+
+    @field_validator("jwt_signing_key", mode="before")
+    @classmethod
+    def validate_jwt_signing_key(cls, value: object) -> object:
+        """Reject empty or weak (<32 byte) signing keys when supplied."""
+        if value is None:
+            return None
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else str(value)
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if len(stripped.encode("utf-8")) < 32:
+            raise ValueError("JWT_SIGNING_KEY must be at least 32 bytes.")
+        return stripped
+
+    @field_validator("auth_cookie_path")
+    @classmethod
+    def validate_auth_cookie_path(cls, value: str) -> str:
+        """Require cookie path to start with '/' without whitespace."""
+        stripped = value.strip()
+        if not stripped.startswith("/") or any(ch.isspace() for ch in stripped):
+            raise ValueError("AUTH_COOKIE_PATH must start with '/' and contain no whitespace.")
+        return stripped
+
     @field_validator("redis_url", mode="before")
     @classmethod
     def validate_redis_url(cls, value: object) -> object:
@@ -234,15 +379,40 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_security_invariants(self) -> "Settings":
         """Enforce safe defaults across environments."""
-        if self.app_env is AppEnv.PRODUCTION and self.app_debug:
-            raise ValueError("APP_DEBUG must be false in production.")
+        if self.refresh_token_idle_ttl_seconds > self.refresh_token_absolute_ttl_seconds:
+            raise ValueError(
+                "REFRESH_TOKEN_IDLE_TTL_SECONDS must not exceed REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS."
+            )
+        if self.auth_password_min_length > self.auth_password_max_length:
+            raise ValueError("AUTH_PASSWORD_MIN_LENGTH must not exceed AUTH_PASSWORD_MAX_LENGTH.")
+        if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be true when AUTH_COOKIE_SAMESITE='none'.")
+        if self.app_env is AppEnv.PRODUCTION:
+            if self.app_debug:
+                raise ValueError("APP_DEBUG must be false in production.")
+            if not self.api_cors_origins:
+                raise ValueError("API_CORS_ORIGINS must define explicit origins in production.")
+            if any(not origin.startswith("https://") for origin in self.api_cors_origins):
+                raise ValueError("API_CORS_ORIGINS must use https:// in production.")
+            if self.jwt_signing_key is None:
+                raise ValueError("JWT_SIGNING_KEY is required in production.")
+            key_lower = self.jwt_signing_key.get_secret_value().lower()
+            if "change_me" in key_lower or "placeholder" in key_lower:
+                raise ValueError("JWT_SIGNING_KEY must not use a placeholder value in production.")
+            if not self.auth_cookie_secure:
+                raise ValueError("AUTH_COOKIE_SECURE must be true in production.")
         if self.api_cors_allow_credentials and "*" in self.api_cors_origins:
             raise ValueError(
                 "Wildcard CORS origin '*' cannot be used when API_CORS_ALLOW_CREDENTIALS is true."
             )
-        if not self.api_cors_origins and self.app_env is AppEnv.PRODUCTION:
-            raise ValueError("API_CORS_ORIGINS must define explicit origins in production.")
         return self
+
+    @property
+    def rate_limit_fail_closed(self) -> bool:
+        """Fail closed on Redis rate-limit outages in production by default."""
+        if self.auth_rate_limit_fail_closed is not None:
+            return self.auth_rate_limit_fail_closed
+        return self.app_env is AppEnv.PRODUCTION
 
     @property
     def docs_enabled(self) -> bool:

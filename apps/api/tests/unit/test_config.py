@@ -69,16 +69,61 @@ def test_settings_reject_debug_in_production() -> None:
 
 
 def test_settings_production_defaults_disable_docs_and_require_cors() -> None:
+    prod_key = "a" * 40
     settings = Settings(
         _env_file=None,
         APP_ENV="production",
         API_CORS_ORIGINS="https://app.example.com",
+        JWT_SIGNING_KEY=prod_key,
+        AUTH_COOKIE_SECURE=True,
     )
     assert settings.docs_enabled is False
     assert settings.app_debug is False
+    assert settings.rate_limit_fail_closed is True
 
     with pytest.raises(ValidationError, match="explicit origins in production"):
-        Settings(_env_file=None, APP_ENV="production", API_CORS_ORIGINS="")
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="",
+            JWT_SIGNING_KEY=prod_key,
+            AUTH_COOKIE_SECURE=True,
+        )
+
+    with pytest.raises(ValidationError, match="JWT_SIGNING_KEY is required in production"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="https://app.example.com",
+            AUTH_COOKIE_SECURE=True,
+        )
+
+    with pytest.raises(ValidationError, match="placeholder value in production"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="https://app.example.com",
+            JWT_SIGNING_KEY="change_me_" + "x" * 32,
+            AUTH_COOKIE_SECURE=True,
+        )
+
+    with pytest.raises(ValidationError, match="AUTH_COOKIE_SECURE must be true"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="https://app.example.com",
+            JWT_SIGNING_KEY=prod_key,
+            AUTH_COOKIE_SECURE=False,
+        )
+
+    with pytest.raises(ValidationError, match="https:// in production"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            API_CORS_ORIGINS="http://app.example.com",
+            JWT_SIGNING_KEY=prod_key,
+            AUTH_COOKIE_SECURE=True,
+        )
 
 
 def test_settings_reject_invalid_trace_header() -> None:
