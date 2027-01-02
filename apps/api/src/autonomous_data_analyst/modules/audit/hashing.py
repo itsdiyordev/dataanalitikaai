@@ -39,7 +39,13 @@ def format_timestamp_utc(value: datetime) -> str:
 
 def serialize_metadata_canonical(metadata: dict[str, Any]) -> str:
     """Serialize metadata deterministically as compact UTF-8 JSON with sorted keys."""
-    return json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        metadata,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def canonicalize_audit_payload(
@@ -76,9 +82,13 @@ def canonicalize_audit_payload(
         "trace_id": trace_id,
         "workspace_id": str(workspace_id) if workspace_id is not None else None,
     }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def compute_entry_hash(

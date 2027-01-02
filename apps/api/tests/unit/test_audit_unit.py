@@ -9,10 +9,12 @@ from pydantic import ValidationError
 from autonomous_data_analyst.modules.audit.hashing import (
     GENESIS_HASH,
     HASH_VERSION,
+    canonicalize_audit_payload,
     compute_entry_hash,
     derive_advisory_lock_key,
     derive_chain_scope_key,
     format_timestamp_utc,
+    serialize_metadata_canonical,
 )
 from autonomous_data_analyst.modules.audit.schemas import (
     AuditAction,
@@ -148,3 +150,56 @@ def test_audit_event_input_forbids_unknown_fields_and_bad_status() -> None:
             status=AuditStatus.FAILED,
             unexpected="boom",  # type: ignore[call-arg]
         )
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_audit_input_and_canonical_json_reject_non_finite_floats(non_finite: float) -> None:
+    with pytest.raises(ValidationError):
+        AuditEventInput(
+            action_type=AuditAction.WORKSPACE_ACCESS_DENIED.value,
+            resource_type="workspace",
+            status=AuditStatus.BLOCKED,
+            metadata={"score": non_finite},
+        )
+
+    with pytest.raises(ValueError):
+        serialize_metadata_canonical({"score": non_finite})
+
+    with pytest.raises(ValueError):
+        canonicalize_audit_payload(
+            hash_version=HASH_VERSION,
+            chain_scope_key="global",
+            chain_position=1,
+            prev_hash=GENESIS_HASH,
+            event_id=uuid4(),
+            actor_user_id=None,
+            workspace_id=None,
+            timestamp=datetime(2027, 1, 2, 10, 0, 0, tzinfo=UTC),
+            action_type=AuditAction.WORKSPACE_ACCESS_DENIED.value,
+            resource_type="workspace",
+            resource_id=None,
+            status=AuditStatus.BLOCKED.value,
+            trace_id="t-nan",
+            metadata={"score": non_finite},
+        )
+
+
+def test_audit_event_input_accepts_valid_scalar_metadata() -> None:
+    event = AuditEventInput(
+        action_type=AuditAction.WORKSPACE_ACCESS_DENIED.value,
+        resource_type="workspace",
+        status=AuditStatus.BLOCKED,
+        metadata={
+            "label": "denied",
+            "attempts": 3,
+            "latency_ms": 12.5,
+            "zero": 0.0,
+            "negative": -1.25,
+            "flag": True,
+            "empty": None,
+        },
+    )
+    assert event.metadata["latency_ms"] == 12.5
+    assert event.metadata["attempts"] == 3
+    assert event.metadata["flag"] is True
+    assert event.metadata["empty"] is None

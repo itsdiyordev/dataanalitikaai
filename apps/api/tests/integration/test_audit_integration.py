@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import secrets
 import sys
 from collections.abc import Coroutine
 from pathlib import Path
@@ -16,6 +17,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from redis.asyncio import Redis
 from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from autonomous_data_analyst.bootstrap.app import create_app
@@ -715,5 +717,153 @@ def test_audit_failure_rolls_back_registration_and_login(migrated_audit_db: str)
         finally:
             await _clear_rate_limits()
             await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_runtime_role_inherits_audit_privileges_and_denies_set_role(
+    migrated_audit_db: str,
+) -> None:
+    """Verify non-owner runtime login inherits SELECT/INSERT with SET FALSE (TASK 1.10.1)."""
+    assert TEST_DATABASE_URL is not None
+    runtime_role = "ada_t1101_runtime"
+    runtime_password = secrets.token_hex(24)
+    base_url = make_url(TEST_DATABASE_URL)
+    db_name = base_url.database
+    assert db_name is not None
+    runtime_url = base_url.set(username=runtime_role, password=runtime_password).render_as_string(
+        hide_password=False
+    )
+
+    async def scenario() -> None:
+        admin_mgr = DatabaseManager.from_settings(_settings())
+        runtime_mgr: DatabaseManager | None = None
+        try:
+            role_sql = ROLE_SQL_PATH.read_text(encoding="utf-8")
+            async with admin_mgr.engine.begin() as conn:
+                await conn.execute(text(role_sql))
+                await conn.execute(text(f"DROP ROLE IF EXISTS {runtime_role}"))
+                await conn.execute(
+                    text(
+                        f"CREATE ROLE {runtime_role} LOGIN PASSWORD '{runtime_password}' "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
+                    )
+                )
+                await conn.execute(
+                    text(f"GRANT ada_audit_writer TO {runtime_role} WITH INHERIT TRUE, SET FALSE")
+                )
+                await conn.execute(text(f'GRANT CONNECT ON DATABASE "{db_name}" TO {runtime_role}'))
+
+            # Connect via a genuine separate non-owner runtime login connection.
+            runtime_mgr = DatabaseManager.from_settings(_settings(DATABASE_URL=runtime_url))
+            ws_id = uuid4()
+            svc = AuditService(AuditRepository())
+
+            # 1-3. Verify pg_roles flags and pg_auth_members options from catalog.
+            async with runtime_mgr.engine.connect() as conn:
+                role_flags = (
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT rolsuper, rolcreatedb, rolcreaterole, rolinherit "
+                                "FROM pg_roles WHERE rolname = :r"
+                            ),
+                            {"r": runtime_role},
+                        )
+                    )
+                    .mappings()
+                    .one()
+                )
+                assert role_flags["rolsuper"] is False
+                assert role_flags["rolcreatedb"] is False
+                assert role_flags["rolcreaterole"] is False
+                assert role_flags["rolinherit"] is False
+
+                membership = (
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT m.inherit_option, m.set_option "
+                                "FROM pg_auth_members m "
+                                "JOIN pg_roles gr ON gr.oid = m.roleid "
+                                "JOIN pg_roles mr ON mr.oid = m.member "
+                                "WHERE gr.rolname = 'ada_audit_writer' "
+                                "AND mr.rolname = :r"
+                            ),
+                            {"r": runtime_role},
+                        )
+                    )
+                    .mappings()
+                    .one()
+                )
+                assert membership["inherit_option"] is True
+                assert membership["set_option"] is False
+
+                # Confirm runtime role is NOT the table owner.
+                owner = (
+                    await conn.execute(
+                        text(
+                            "SELECT pg_get_userbyid(relowner) FROM pg_class "
+                            "WHERE oid = 'public.audit_events'::regclass"
+                        )
+                    )
+                ).scalar_one()
+                assert owner != runtime_role
+
+            # 4-5. INSERT and SELECT succeed via inherited privileges (NO SET ROLE).
+            async with session_scope(runtime_mgr.session_factory) as s:
+                ev = await svc.record_event(
+                    s,
+                    AuditEventInput(
+                        action_type=AuditAction.WORKSPACE_ACCESS_DENIED.value,
+                        resource_type="workspace",
+                        resource_id=str(ws_id),
+                        status=AuditStatus.BLOCKED,
+                        actor_user_id=uuid4(),
+                        workspace_id=ws_id,
+                        trace_id="runtime-inherit-trace",
+                        metadata={"reason": "access_denied", "score": 0.75},
+                    ),
+                )
+                ev_id = ev.event_id
+                fetched = (
+                    await s.execute(select(AuditEvent).where(AuditEvent.event_id == ev_id))
+                ).scalar_one()
+                assert fetched.chain_position == 1
+                assert fetched.event_metadata["score"] == 0.75
+                await s.commit()
+
+            # 6-8. UPDATE, DELETE, TRUNCATE MUST all be rejected.
+            for stmt, params in (
+                (
+                    text("UPDATE public.audit_events SET status = 'failed' WHERE event_id = :id"),
+                    {"id": ev_id},
+                ),
+                (
+                    text("DELETE FROM public.audit_events WHERE event_id = :id"),
+                    {"id": ev_id},
+                ),
+                (text("TRUNCATE TABLE public.audit_events"), {}),
+            ):
+                with pytest.raises((ProgrammingError, IntegrityError)):
+                    async with runtime_mgr.engine.begin() as conn:
+                        await conn.execute(stmt, params)
+
+            # 9. SET ROLE ada_audit_writer MUST be rejected (SET FALSE).
+            with pytest.raises(ProgrammingError, match="permission denied"):
+                async with runtime_mgr.engine.begin() as conn:
+                    await conn.execute(text("SET ROLE ada_audit_writer"))
+        finally:
+            if runtime_mgr is not None:
+                await runtime_mgr.dispose()
+            try:
+                async with admin_mgr.engine.begin() as conn:
+                    await conn.execute(
+                        text(f'REVOKE CONNECT ON DATABASE "{db_name}" FROM {runtime_role}')
+                    )
+                    await conn.execute(text(f"REVOKE ada_audit_writer FROM {runtime_role}"))
+                    await conn.execute(text(f"DROP ROLE IF EXISTS {runtime_role}"))
+            finally:
+                await admin_mgr.dispose()
 
     _run(scenario())

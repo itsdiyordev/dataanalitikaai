@@ -90,10 +90,23 @@
 2. **Ограниченная роль `ada_audit_writer`:** [02_create_audit_writer_role.sql](../infra/postgres/02_create_audit_writer_role.sql) (ручной DBA-скрипт без паролей):
    - Разрешено: `USAGE` на `public`, `SELECT` и `INSERT` на `public.audit_events`.
    - Запрещено: `UPDATE`, `DELETE`, `TRUNCATE`, владение таблицей, `SUPERUSER`.
-3. **Production vs Dev:**
-   - В production API обязан подключаться под **non-owner, non-superuser** login-ролью с `GRANT ada_audit_writer`. Роль миграций должна быть отдельной.
-   - В локальной разработке / CI с ролью владельца БД настоящая изоляция привилегий не обеспечивается; ограниченные права проверяются тестом через `SET LOCAL ROLE ada_audit_writer`.
-4. **Приватность:** в `audit_events` запрещены сырые email, пароли, хеши паролей, JWT, refresh-токены, CSRF, cookies, API/signing keys, IP-адреса, тела запросов, сырые датасеты и полные результаты SQL (валидация ключей и шаблонов значений + запрет вложенных объектов + лимит 4096 байт).
+3. **Модель наследования runtime-роли (`TASK 1.10.1`, PostgreSQL 16+ / 18):**
+   - Runtime-роль приложения (`ada_api_runtime`) остаётся **`NOINHERIT`**, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE` — это защищает от случайного наследования привилегий любых будущих ролей.
+   - Членство выдаётся явно с параметрами:
+     ```sql
+     GRANT ada_audit_writer TO ada_api_runtime
+         WITH INHERIT TRUE, SET FALSE;
+     ```
+   - `INHERIT TRUE` позволяет обычным запросам API выполнять `SELECT` и `INSERT` на `public.audit_events` без вызова `SET ROLE`.
+   - `SET FALSE` явно запрещает переключение в роль `ada_audit_writer` через `SET ROLE ada_audit_writer`.
+   - Запрещены `UPDATE`, `DELETE`, `TRUNCATE` и `SET ROLE ada_audit_writer`.
+4. **Production vs Dev:**
+   - В production API обязан подключаться под **non-owner, non-superuser** login-ролью с `GRANT ada_audit_writer TO ... WITH INHERIT TRUE, SET FALSE`. Роль миграций должна быть отдельной.
+   - В локальной разработке / CI с ролью владельца БД настоящая изоляция привилегий не обеспечивается; модель прав проверяется интеграционным тестом `test_runtime_role_inherits_audit_privileges_and_denies_set_role` через отдельное non-owner login-подключение.
+5. **Приватность и валидация JSON (`TASK 1.10.1`):**
+   - В `audit_events` запрещены сырые email, пароли, хеши паролей, JWT, refresh-токены, CSRF, cookies, API/signing keys, IP-адреса, тела запросов, сырые датасеты и полные результаты SQL (валидация ключей и шаблонов значений + запрет вложенных объектов + лимит 4096 байт).
+   - Неконечные значения с плавающей точкой (`NaN`, `Infinity`, `-Infinity`) явно отклоняются как в `AuditEventInput` (`allow_inf_nan=False` + проверка `math.isfinite()`), так и защитно в каноническом JSON-сериализаторе (`allow_nan=False`). Допустимые значения: `str`, `int`, конечный `float`, `bool`, `None`.
+   - Регрессионные тесты: `test_audit_input_and_canonical_json_reject_non_finite_floats`, `test_audit_event_input_accepts_valid_scalar_metadata` и `test_runtime_role_inherits_audit_privileges_and_denies_set_role`.
 
 ---
 

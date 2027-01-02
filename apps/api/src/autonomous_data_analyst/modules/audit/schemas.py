@@ -1,5 +1,6 @@
 """Strict Pydantic contracts and action catalog for audit events (FR-083, SEC-019)."""
 
+import math
 import re
 from enum import StrEnum
 from uuid import UUID
@@ -71,7 +72,7 @@ class AuditAction(StrEnum):
 class AuditEventInput(BaseModel):
     """Validated, privacy-safe input passed to ``AuditService.record_event()``."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     action_type: str = Field(..., min_length=3, max_length=64)
     resource_type: str = Field(..., min_length=2, max_length=64)
@@ -131,6 +132,8 @@ class AuditEventInput(BaseModel):
                 raise ValueError(f"Forbidden sensitive metadata key: {key!r}.")
             if item is not None and not isinstance(item, (str, int, float, bool)):
                 raise ValueError("Audit metadata values must be flat JSON scalars.")
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError(f"Audit metadata value for {key!r} must be a finite number.")
             if isinstance(item, str):
                 if len(item) > MAX_METADATA_VALUE_LENGTH:
                     raise ValueError(f"Audit metadata value for {key!r} exceeds max length.")

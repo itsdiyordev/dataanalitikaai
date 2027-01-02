@@ -22,13 +22,24 @@
 --     role granted `ada_audit_writer` (separate from the Alembic migration and
 --     DBA administrative account).
 --   - Local development / CI setups using the database owner role do NOT
---     provide production-grade role separation; use `SET ROLE ada_audit_writer`
---     or a dedicated non-owner login to verify restricted privileges.
+--     provide production-grade role separation; verify the intended runtime
+--     model with a non-owner `NOINHERIT` login granted `ada_audit_writer`
+--     using `WITH INHERIT TRUE, SET FALSE`.
+--
+-- Why `ada_api_runtime` stays `NOINHERIT` while membership uses
+-- `WITH INHERIT TRUE, SET FALSE` (PostgreSQL 16+ / 18):
+--   - Keeping `NOINHERIT` on the login role prevents unintended automatic
+--     inheritance from any future role memberships added accidentally.
+--   - `INHERIT TRUE` on this specific grant lets ordinary API requests execute
+--     `SELECT` and `INSERT` on `public.audit_events` without issuing `SET ROLE`.
+--   - `SET FALSE` explicitly forbids switching into `ada_audit_writer` via
+--     `SET ROLE ada_audit_writer`.
 --
 -- DBA login provisioning example (replace placeholder password in secret vault):
 --   CREATE ROLE ada_api_runtime LOGIN PASSWORD '<from-secret-manager>'
 --       NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
---   GRANT ada_audit_writer TO ada_api_runtime;
+--   GRANT ada_audit_writer TO ada_api_runtime
+--       WITH INHERIT TRUE, SET FALSE;
 --   -- Grant least-privilege table access required by other API modules separately.
 -- =============================================================================
 

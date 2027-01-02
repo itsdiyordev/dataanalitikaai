@@ -6,6 +6,17 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.10.1]` — 2027-01-02 (TASK 1.10.1 — Audit Runtime Role Inheritance & Metadata JSON Hardening)
+
+> *Устранены два замечания независимого ревью TASK 1.10: явное наследование привилегий `ada_audit_writer` (`WITH INHERIT TRUE, SET FALSE`) и запрет неконечных чисел `NaN`/`Infinity`/`-Infinity` в метаданных и канонической JSON-сериализации.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **P1 (`infra/postgres/02_create_audit_writer_role.sql`):** пример выдачи членства обновлён на `GRANT ada_audit_writer TO ada_api_runtime WITH INHERIT TRUE, SET FALSE;` с сохранением `NOINHERIT` на самой runtime-роли. Добавлен интеграционный тест `test_runtime_role_inherits_audit_privileges_and_denies_set_role` с реальным non-owner login-подключением.
+- **P2 (`modules/audit/schemas.py`, `modules/audit/hashing.py`):** отклонение `NaN`, `Infinity`, `-Infinity` на уровне входного контракта (`allow_inf_nan=False` + `math.isfinite()`) и защитно в `json.dumps(..., allow_nan=False)`.
+- **Документация:** обновлен [42_BASE_AUDIT_IMPLEMENTATION.md](./42_BASE_AUDIT_IMPLEMENTATION.md).
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.10]` — 2027-01-02 (TASK 1.10 — Base Audit Trail Foundation)
 
 > *Реализована базовая основа append-only, hash-chained журнала аудита (`FR-083`, `SEC-019`, `BCM-14`, `MOD-28`) с миграцией `0006_create_audit_events`, триггерами защиты, ролью `ada_audit_writer` и транзакционной интеграцией `auth.*` / `workspace.access.denied`.*
