@@ -9,8 +9,8 @@
 | **Тип задачи** | **DESIGN-ONLY** (код, миграции, зависимости, lockfile, Docker и CI НЕ изменялись) |
 | **Статус** | **`APPROVED & IMPLEMENTED` (TASK 2.4)** |
 | **Базовый коммит (`main`)** | `dc8e4c0335ab1d77de5d7b86d30dbb2485760094` |
-| **Текущая голова миграций** | `0010_upload_recovery_attempts` |
-| **Связанные документы** | [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md), [49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md), [50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md](./50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md) |
+| **Текущая голова миграций** | `0011_dataset_ingestion_pipeline` |
+| **Связанные документы** | [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md), [49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md), [50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md](./50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md), [51_DATASET_INGESTION_OPERATIONAL_RUNBOOK.md](./51_DATASET_INGESTION_OPERATIONAL_RUNBOOK.md) |
 | **Связанные ADR / требования** | `ADR-003` (`OD-003`), `ADR-005` (`OD-007`), `ADR-008`, `FR-011`–`FR-014`, `FR-083`, `FR-092`, `SEC-019` |
 | **Открытые решения (не тронуты)** | `OD-006` (`OPEN`), `OD-008` (`OPEN` — XLSX), `OD-014` (`OPEN` — PostgreSQL RLS) |
 

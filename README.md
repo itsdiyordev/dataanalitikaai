@@ -20,7 +20,7 @@
 
 | Параметр | Значение |
 |---|---|
-| **Текущая задача** | `TASK 2.4 — Master Implementation: Complete Autonomous Dataset Ingestion Pipeline` (**IMPLEMENTED** на утверждённом baseline `dc8e4c0`; ожидает независимого ревью и приёмки) |
+| **Текущая задача** | `TASK 2.4 — Independent Audit Remediation` (**IMPLEMENTED — READY FOR INDEPENDENT REVIEW** на baseline `f12daad`; закрыты `BLOCKER-01`, `BLOCKER-02` и совокупная temp-квота воркера) |
 | **Статус Phase 1** | **`COMPLETED / ACCEPTED`** (Architecture & Foundation, TASK 1.1–1.12, commit `36f64c0`) |
 | **Статус Phase 2 (M1)** | **`IN PROGRESS` — реализованы реестр датасетов (`TASK 2.1`), потоковый Upload API (`TASK 2.2`), библиотека `tabular_processing` (`TASK 2.3`–`2.3.2`) и асинхронный пайплайн инжестинга (`TASK 2.4`); Data Profiling, Data Quality, production DuckDB и File Analyst MVP ещё НЕ реализованы** |
 | **Версия baseline продуктов** | `v1.0.0-baseline` (утвержденная документация Phase 0, **не** релиз ПО) |

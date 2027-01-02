@@ -51,6 +51,7 @@ class ReaperSweepResult:
 
     requeued_versions: int = 0
     failed_versions: int = 0
+    parked_orphan_artifacts: int = 0
     deleted_artifacts: int = 0
     deferred_artifacts: int = 0
     skipped_referenced_artifacts: int = 0
@@ -92,6 +93,15 @@ class IngestionReaper:
             elif outcome == "failed":
                 failed += 1
 
+        parked_orphans = 0
+        seen_staging_ids: set[UUID] = set()
+        for _ in range(max_artifacts):
+            park_outcome = await self._park_one_orphan_staging_artifact(seen_staging_ids)
+            if park_outcome is None:
+                break
+            if park_outcome == "parked":
+                parked_orphans += 1
+
         deleted = 0
         deferred = 0
         skipped_ref = 0
@@ -109,6 +119,7 @@ class IngestionReaper:
         return ReaperSweepResult(
             requeued_versions=requeued,
             failed_versions=failed,
+            parked_orphan_artifacts=parked_orphans,
             deleted_artifacts=deleted,
             deferred_artifacts=deferred,
             skipped_referenced_artifacts=skipped_ref,
@@ -322,6 +333,141 @@ class IngestionReaper:
             )
             return None
 
+    async def _park_one_orphan_staging_artifact(self, seen_ids: set[UUID]) -> str | None:
+        """Promote at most ONE provably orphaned ``staging`` artifact to ``pending_delete``.
+
+        Safe orphan cases:
+        1. ``dataset_version_id IS NULL`` (owning version deleted via FK ``ON DELETE SET NULL``).
+        2. Owning version is terminal (``processed``/``profiling``/``ready``/``failed``)
+           or parent dataset is ``deleted``.
+        3. Owning version has no active lease owned by ``artifact.attempt_lease_token``
+           (lease NULL, expired, or held by a different generation token).
+
+        Preserves canonical lock order:
+        ``dataset_versions`` (when present) -> ``dataset_ingestion_artifacts``.
+        """
+        try:
+            async with self._session_factory() as session, session.begin():
+                now = await _db_clock_now(session)
+                exclude_ids = tuple(seen_ids)
+                candidate = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT a.id, a.dataset_version_id
+                            FROM public.dataset_ingestion_artifacts a
+                            LEFT JOIN public.dataset_versions dv
+                                ON dv.id = a.dataset_version_id
+                            LEFT JOIN public.datasets ds
+                                ON ds.id = dv.dataset_id
+                            WHERE a.status = 'staging'
+                              AND (
+                                  a.dataset_version_id IS NULL
+                                  OR dv.id IS NULL
+                                  OR dv.status IN ('processed', 'profiling', 'ready', 'failed')
+                                  OR ds.status = 'deleted'
+                                  OR dv.ingestion_lease_owner IS NULL
+                                  OR dv.ingestion_lease_expires_at IS NULL
+                                  OR dv.ingestion_lease_expires_at <= clock_timestamp()
+                                  OR dv.ingestion_lease_owner <> a.attempt_lease_token
+                              )
+                              AND (
+                                  cardinality(CAST(:exclude_ids AS uuid[])) = 0
+                                  OR NOT (a.id = ANY(CAST(:exclude_ids AS uuid[])))
+                              )
+                            ORDER BY a.updated_at ASC, a.id ASC
+                            LIMIT 1
+                            """
+                        ),
+                        {"exclude_ids": list(exclude_ids)},
+                    )
+                ).first()
+                if candidate is None:
+                    return None
+
+                art_id: UUID = candidate[0]
+                ver_id: UUID | None = candidate[1]
+                seen_ids.add(art_id)
+
+                version: DatasetVersion | None = None
+                ds_status: str | None = None
+                if ver_id is not None:
+                    # Canonical lock order: lock dataset_versions BEFORE artifact.
+                    version = (
+                        await session.execute(
+                            select(DatasetVersion)
+                            .where(DatasetVersion.id == ver_id)
+                            .with_for_update(skip_locked=True)
+                        )
+                    ).scalar_one_or_none()
+                    if version is None:
+                        # Either locked by an active worker OR deleted concurrently.
+                        still_exists = (
+                            await session.execute(
+                                select(DatasetVersion.id).where(DatasetVersion.id == ver_id)
+                            )
+                        ).scalar_one_or_none()
+                        if still_exists is not None:
+                            return "skipped"
+                    else:
+                        ds_status = (
+                            await session.execute(
+                                select(Dataset.status).where(Dataset.id == version.dataset_id)
+                            )
+                        ).scalar_one_or_none()
+
+                artifact = (
+                    await session.execute(
+                        select(DatasetIngestionArtifact)
+                        .where(
+                            DatasetIngestionArtifact.id == art_id,
+                            DatasetIngestionArtifact.status == "staging",
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                ).scalar_one_or_none()
+                if artifact is None:
+                    return "skipped"
+
+                # Re-verify orphan safety under locks so a live worker's artifact is never parked.
+                if artifact.dataset_version_id is None or version is None:
+                    reason = "ORPHAN_VERSION_DELETED"
+                elif (
+                    version.status in ("processed", "profiling", "ready", "failed")
+                    or ds_status is None
+                    or ds_status == DatasetStatus.DELETED.value
+                ):
+                    reason = "ORPHAN_VERSION_TERMINAL"
+                elif (
+                    version.ingestion_lease_owner is not None
+                    and version.ingestion_lease_owner == artifact.attempt_lease_token
+                    and version.ingestion_lease_expires_at is not None
+                    and version.ingestion_lease_expires_at > now
+                ):
+                    return "skipped"
+                else:
+                    reason = "ORPHAN_LEASE_LOST"
+
+                artifact.status = "pending_delete"
+                artifact.last_error_code = artifact.last_error_code or reason
+                artifact.updated_at = now
+                await session.flush()
+                logger.info(
+                    "Reaper parked orphan staging artifact for deletion",
+                    extra={
+                        "event": "artifact_orphan_parked",
+                        "artifact_id": str(art_id),
+                        "reason": reason,
+                    },
+                )
+                return "parked"
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "Reaper orphan staging scan failed",
+                extra={"event": "artifact_orphan_scan_error", "error_type": type(exc).__name__},
+            )
+            return None
+
     async def _cleanup_one_artifact(self) -> str | None:
         """Delete at most ONE ``pending_delete`` artifact strictly outside DB TX."""
         artifact_id: UUID | None = None
@@ -384,8 +530,9 @@ class IngestionReaper:
             return None
 
         assert artifact_id is not None and storage_key_str is not None
+        object_existed = True
         try:
-            await asyncio.to_thread(
+            object_existed = await asyncio.to_thread(
                 self._storage.delete_object,
                 StorageObjectKey.parse(storage_key_str),
             )
@@ -395,7 +542,10 @@ class IngestionReaper:
                     now = await _db_clock_now(session)
                     await session.execute(
                         update(DatasetIngestionArtifact)
-                        .where(DatasetIngestionArtifact.id == artifact_id)
+                        .where(
+                            DatasetIngestionArtifact.id == artifact_id,
+                            DatasetIngestionArtifact.status == "pending_delete",
+                        )
                         .values(
                             delete_attempt_count=DatasetIngestionArtifact.delete_attempt_count + 1,
                             last_error_code="STORAGE_DELETE_FAILED",
@@ -417,10 +567,13 @@ class IngestionReaper:
                 now = await _db_clock_now(session)
                 await session.execute(
                     update(DatasetIngestionArtifact)
-                    .where(DatasetIngestionArtifact.id == artifact_id)
+                    .where(
+                        DatasetIngestionArtifact.id == artifact_id,
+                        DatasetIngestionArtifact.status == "pending_delete",
+                    )
                     .values(
                         status="deleted",
-                        last_error_code=None,
+                        last_error_code=None if object_existed else "ALREADY_MISSING",
                         updated_at=now,
                     )
                 )

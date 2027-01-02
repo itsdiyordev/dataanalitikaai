@@ -110,12 +110,13 @@
 - **Если победил `Reaper`:** он очищает просроченный lease и создаёт `gen=N`. Опоздавший `POST /fail` со старым `lease_token` видит несовпадение → возвращает `409 LEASE_LOST` и ничего не меняет.
 - **При `DuplicateOutboxEventError` или любой ошибке БД:** вся транзакция откатывается (и `ingestion_generation_count`, и `status`, и `outbox_events` остаются в исходном состоянии); следующий цикл `Reaper` безопасно повторяет попытку.
 
-### 4.5. Протокол D — Точное поведение `409 BACKOFF_ACTIVE`
+### 4.5. Протокол D — Точное поведение `409 BACKOFF_ACTIVE` и гарантия commit-before-raise
 - Возвращается `claim`, когда `dv.status == 'uploaded'`, `dv.ingestion_lease_owner IS NULL` и `dv.ingestion_next_attempt_at > clock_timestamp()`.
-- Под той же блокировкой `FOR UPDATE` сервер проверяет `EXISTS` неопубликованного не-dead-lettered события для `dv.id`:
-  - Если есть → `409 BACKOFF_ACTIVE {next_attempt_at, retry_event_scheduled: true}`.
-  - Если отсутствует (потеряно/dead-lettered) и `ingestion_generation_count < max_total_generations` → атомарно вставляет `next_gen` с `available_at = dv.ingestion_next_attempt_at`, увеличивает `ingestion_generation_count`, возвращает `409 BACKOFF_ACTIVE {next_attempt_at, retry_event_scheduled: true}`.
-  - Если лимит генераций исчерпан → переводит в терминальный `failed` (`GENERATION_LIMIT_EXCEEDED`), возвращает `409 GENERATION_LIMIT_EXCEEDED`.
+- Под той же блокировкой `FOR UPDATE` сервер проверяет `EXISTS` неопубликованного не-dead-lettered события для `dv.id` и возвращает внутренний результат `_ClaimTxOutcome` **после** коммита транзакции:
+  - Если есть → commit (read-only), затем `409 BACKOFF_ACTIVE`.
+  - Если отсутствует (потеряно/dead-lettered) и `ingestion_generation_count < max_total_generations` → атомарно вставляет `next_gen` с `available_at = dv.ingestion_next_attempt_at`, увеличивает `ingestion_generation_count`, **коммитит транзакцию**, затем возвращает `409 BACKOFF_ACTIVE`.
+  - Если лимит генераций исчерпан → переводит в терминальный `failed` (`GENERATION_LIMIT_EXCEEDED`), **коммитит транзакцию**, затем возвращает `409 GENERATION_LIMIT_EXCEEDED`.
+- Аналогично при `ingestion_attempt_count >= max_attempts` терминальный переход в `failed` (`ATTEMPT_LIMIT_EXCEEDED`) **коммитится до** возбуждения `409 ATTEMPT_LIMIT_EXCEEDED`. При ошибке БД до коммита откатывается вся транзакция целиком (`503 DB_UNAVAILABLE`).
 
 ---
 
@@ -139,6 +140,13 @@
 
 **Гарантии (9 граничных случаев):**
 - До `put_object()` строка создаётся в `staging` (TX A) — падение до/после `os.link()` или до `complete` никогда не теряет ссылку.
+- При потере lease в TX B (`stage_parquet_artifact()`) статус `pending_delete` и `last_error_code='LEASE_LOST'` **коммитятся до** возбуждения `IngestionLeaseLostError` (`409 LEASE_LOST`), исключая откат пометки очистки.
+- `IngestionReaper` выполняет bounded scan orphan `staging`-артефактов (`_park_one_orphan_staging_artifact`) в каноническом порядке блокировок (`dataset_versions -> dataset_ingestion_artifacts`, `FOR UPDATE SKIP LOCKED`), безопасно переводя в `pending_delete` артефакты с:
+  1. `dataset_version_id IS NULL` (после удаления версии и FK `ON DELETE SET NULL`, `ORPHAN_VERSION_DELETED`);
+  2. терминальной версией (`processed`/`profiling`/`ready`/`failed`) или удалённым датасетом (`ORPHAN_VERSION_TERMINAL`);
+  3. отсутствующей, истёкшей или чужой арендой (`dv.ingestion_lease_owner <> a.attempt_lease_token`, `ORPHAN_LEASE_LOST`).
+  **Активный `staging`-артефакт живого воркера никогда не затрагивается.**
+- Если объект в `StorageBackend` уже отсутствует (`delete_object()` → `False`), `Reaper` идемпотентно переводит строку в терминальный `status='deleted'` с `last_error_code='ALREADY_MISSING'`. Финальный `UPDATE` ограничен условием `status = 'pending_delete'`.
 - Новая попытка создаёт новый `K2`, не перезаписывая `K1`.
 - `POST /complete` ставит выбранный `artifact_id` в `committed`, остальные `staging` версии → `pending_delete`.
 - Устаревший воркер не имеет `DELETE` API и FS-доступа — физически не может удалить `K2`.

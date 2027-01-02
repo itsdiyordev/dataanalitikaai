@@ -29,7 +29,7 @@ import random
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, text, update
@@ -365,6 +365,37 @@ class RawStreamHandle:
     file_size_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimTxOutcome:
+    """Internal result returned from ``claim_attempt()`` AFTER commit."""
+
+    kind: Literal[
+        "claimed",
+        "already_terminal",
+        "stale_generation",
+        "not_found",
+        "raw_metadata_mismatch",
+        "lease_busy",
+        "backoff_active",
+        "attempt_limit_exceeded",
+        "generation_limit_exceeded",
+    ]
+    current_status: str | None = None
+    current_generation: int | None = None
+    attempt_id: UUID | None = None
+    lease_token: UUID | None = None
+    expires_at: datetime | None = None
+    now: datetime | None = None
+    attempt_number: int | None = None
+    file_format: str | None = None
+    raw_sha256: str | None = None
+    raw_size: int | None = None
+    workspace_id: UUID | None = None
+    dataset_id: UUID | None = None
+    dataset_version_id: UUID | None = None
+    created_at: datetime | None = None
+
+
 class DatasetIngestionService:
     """Core backend orchestration for `/internal/v1/ingestion/*`."""
 
@@ -403,7 +434,12 @@ class DatasetIngestionService:
         | ClaimAttemptAlreadyTerminalResponse
         | ClaimAttemptStaleGenerationResponse
     ):
-        """Idempotently claim a dataset version under ``SELECT ... FOR UPDATE``."""
+        """Idempotently claim a dataset version under ``SELECT ... FOR UPDATE``.
+
+        All database mutations (including terminal ``failed`` transitions on
+        limit exhaustion and recovery retry Outbox insertion during active
+        backoff) commit BEFORE any HTTP-mapped exception is raised.
+        """
         try:
             async with self._session_factory() as session, session.begin():
                 now = await _db_clock_now(session)
@@ -419,124 +455,184 @@ class DatasetIngestionService:
                     )
                 ).scalar_one_or_none()
                 if version is None:
-                    raise DatasetVersionNotFoundError()
-
-                dataset_status = (
-                    await session.execute(
-                        select(Dataset.status).where(
-                            Dataset.id == version.dataset_id,
-                            Dataset.workspace_id == version.workspace_id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if dataset_status is None or dataset_status == DatasetStatus.DELETED.value:
-                    return ClaimAttemptAlreadyTerminalResponse(current_status="deleted")
-
-                if version.status in _TERMINAL_OR_DONE_STATUSES:
-                    return ClaimAttemptAlreadyTerminalResponse(current_status=version.status)
-
-                if version.file_format not in ("csv", "parquet"):
-                    return ClaimAttemptAlreadyTerminalResponse(current_status="unsupported_format")
-
-                # Reject stale generation BEFORE mutating anything.
-                if request.generation < version.ingestion_generation_count:
-                    return ClaimAttemptStaleGenerationResponse(
-                        current_generation=version.ingestion_generation_count
-                    )
-
-                if (
-                    version.sha256 != request.expected_raw_sha256
-                    or version.file_size_bytes != request.expected_raw_file_size_bytes
-                ):
-                    raise RawMetadataMismatchError()
-
-                # Active lease held by another worker.
-                if (
-                    version.ingestion_lease_owner is not None
-                    and version.ingestion_lease_expires_at is not None
-                    and version.ingestion_lease_expires_at > now
-                ):
-                    raise IngestionLeaseBusyError()
-
-                # Retry backoff window active (Protocol D in docs/49 §4.5).
-                if (
-                    version.status == DatasetVersionStatus.UPLOADED.value
-                    and version.ingestion_lease_owner is None
-                    and version.ingestion_next_attempt_at is not None
-                    and version.ingestion_next_attempt_at > now
-                ):
-                    has_pending = await _has_pending_outbox_event(session, version.id)
-                    if not has_pending:
-                        if (
-                            version.ingestion_generation_count
-                            >= self._settings.ingestion_max_total_generations
-                        ):
-                            await self._transition_terminal_failed(
-                                session,
-                                version,
-                                error_code="GENERATION_LIMIT_EXCEEDED",
-                                correlation_id=correlation_id,
-                                now=now,
+                    outcome = _ClaimTxOutcome(kind="not_found")
+                else:
+                    dataset_status = (
+                        await session.execute(
+                            select(Dataset.status).where(
+                                Dataset.id == version.dataset_id,
+                                Dataset.workspace_id == version.workspace_id,
                             )
-                            raise IngestionGenerationLimitExceededError()
-                        next_gen = version.ingestion_generation_count + 1
-                        version.ingestion_generation_count = next_gen
-                        version.ingestion_updated_at = now
-                        await self._outbox.append_event(
-                            session,
-                            build_ingestion_outbox_envelope(
-                                workspace_id=version.workspace_id,
-                                dataset_id=version.dataset_id,
-                                dataset_version_id=version.id,
-                                file_format=version.file_format,
-                                raw_sha256=version.sha256,
-                                raw_file_size_bytes=version.file_size_bytes,
-                                generation=next_gen,
-                                attempt_reason="recovery_requeue",
-                                correlation_id=correlation_id,
-                                created_at=now,
-                                available_at=version.ingestion_next_attempt_at,
-                            ),
                         )
-                    raise IngestionBackoffActiveError()
-
-                # Enforce durable DB attempt limit before issuing a new lease.
-                if version.ingestion_attempt_count >= self._settings.ingestion_max_attempts:
-                    await self._transition_terminal_failed(
-                        session,
-                        version,
-                        error_code="ATTEMPT_LIMIT_EXCEEDED",
-                        correlation_id=correlation_id,
-                        now=now,
-                    )
-                    raise IngestionAttemptLimitExceededError()
-
-                attempt_id = uuid4()
-                lease_token = uuid4()
-                expires_at = now + timedelta(seconds=self._settings.ingestion_lease_ttl_seconds)
-                version.status = DatasetVersionStatus.VALIDATING.value
-                version.ingestion_attempt_count += 1
-                version.ingestion_lease_owner = lease_token
-                version.ingestion_lease_expires_at = expires_at
-                version.ingestion_next_attempt_at = None
-                if version.ingestion_started_at is None:
-                    version.ingestion_started_at = now
-                version.ingestion_updated_at = now
-                attempt_number = version.ingestion_attempt_count
-                file_format = version.file_format
-                raw_sha256 = version.sha256
-                raw_size = int(version.file_size_bytes)
-                ws_id = version.workspace_id
-                ds_id = version.dataset_id
-                ver_id = version.id
-                created_at = version.created_at
-                await session.flush()
+                    ).scalar_one_or_none()
+                    if dataset_status is None or dataset_status == DatasetStatus.DELETED.value:
+                        outcome = _ClaimTxOutcome(kind="already_terminal", current_status="deleted")
+                    elif version.status in _TERMINAL_OR_DONE_STATUSES:
+                        outcome = _ClaimTxOutcome(
+                            kind="already_terminal", current_status=version.status
+                        )
+                    elif version.file_format not in ("csv", "parquet"):
+                        outcome = _ClaimTxOutcome(
+                            kind="already_terminal", current_status="unsupported_format"
+                        )
+                    # Reject stale generation BEFORE mutating anything.
+                    elif request.generation < version.ingestion_generation_count:
+                        outcome = _ClaimTxOutcome(
+                            kind="stale_generation",
+                            current_generation=version.ingestion_generation_count,
+                        )
+                    elif (
+                        version.sha256 != request.expected_raw_sha256
+                        or version.file_size_bytes != request.expected_raw_file_size_bytes
+                    ):
+                        outcome = _ClaimTxOutcome(kind="raw_metadata_mismatch")
+                    # Active lease held by another worker.
+                    elif (
+                        version.ingestion_lease_owner is not None
+                        and version.ingestion_lease_expires_at is not None
+                        and version.ingestion_lease_expires_at > now
+                    ):
+                        outcome = _ClaimTxOutcome(kind="lease_busy")
+                    # Retry backoff window active (Protocol D in docs/49 §4.5).
+                    elif (
+                        version.status == DatasetVersionStatus.UPLOADED.value
+                        and version.ingestion_lease_owner is None
+                        and version.ingestion_next_attempt_at is not None
+                        and version.ingestion_next_attempt_at > now
+                    ):
+                        has_pending = await _has_pending_outbox_event(session, version.id)
+                        if not has_pending:
+                            if (
+                                version.ingestion_generation_count
+                                >= self._settings.ingestion_max_total_generations
+                            ):
+                                await self._transition_terminal_failed(
+                                    session,
+                                    version,
+                                    error_code="GENERATION_LIMIT_EXCEEDED",
+                                    correlation_id=correlation_id,
+                                    now=now,
+                                )
+                                outcome = _ClaimTxOutcome(kind="generation_limit_exceeded")
+                            else:
+                                next_gen = version.ingestion_generation_count + 1
+                                version.ingestion_generation_count = next_gen
+                                version.ingestion_updated_at = now
+                                await self._outbox.append_event(
+                                    session,
+                                    build_ingestion_outbox_envelope(
+                                        workspace_id=version.workspace_id,
+                                        dataset_id=version.dataset_id,
+                                        dataset_version_id=version.id,
+                                        file_format=version.file_format,
+                                        raw_sha256=version.sha256,
+                                        raw_file_size_bytes=version.file_size_bytes,
+                                        generation=next_gen,
+                                        attempt_reason="recovery_requeue",
+                                        correlation_id=correlation_id,
+                                        created_at=now,
+                                        available_at=version.ingestion_next_attempt_at,
+                                    ),
+                                )
+                                await session.flush()
+                                outcome = _ClaimTxOutcome(kind="backoff_active")
+                        else:
+                            outcome = _ClaimTxOutcome(kind="backoff_active")
+                    # Enforce durable DB attempt limit before issuing a new lease.
+                    elif version.ingestion_attempt_count >= self._settings.ingestion_max_attempts:
+                        await self._transition_terminal_failed(
+                            session,
+                            version,
+                            error_code="ATTEMPT_LIMIT_EXCEEDED",
+                            correlation_id=correlation_id,
+                            now=now,
+                        )
+                        outcome = _ClaimTxOutcome(kind="attempt_limit_exceeded")
+                    else:
+                        attempt_id = uuid4()
+                        lease_token = uuid4()
+                        expires_at = now + timedelta(
+                            seconds=self._settings.ingestion_lease_ttl_seconds
+                        )
+                        version.status = DatasetVersionStatus.VALIDATING.value
+                        version.ingestion_attempt_count += 1
+                        version.ingestion_lease_owner = lease_token
+                        version.ingestion_lease_expires_at = expires_at
+                        version.ingestion_next_attempt_at = None
+                        if version.ingestion_started_at is None:
+                            version.ingestion_started_at = now
+                        version.ingestion_updated_at = now
+                        outcome = _ClaimTxOutcome(
+                            kind="claimed",
+                            attempt_id=attempt_id,
+                            lease_token=lease_token,
+                            expires_at=expires_at,
+                            now=now,
+                            attempt_number=version.ingestion_attempt_count,
+                            file_format=version.file_format,
+                            raw_sha256=version.sha256,
+                            raw_size=int(version.file_size_bytes),
+                            workspace_id=version.workspace_id,
+                            dataset_id=version.dataset_id,
+                            dataset_version_id=version.id,
+                            created_at=version.created_at,
+                        )
+                        await session.flush()
         except SQLAlchemyError as exc:
             logger.warning(
                 "Database error during ingestion claim",
                 extra={"event": "ingestion_claim_db_error", "error_type": type(exc).__name__},
             )
             raise IngestionDbUnavailableError() from exc
+
+        # Map committed transaction outcome to HTTP-visible response or exception.
+        if outcome.kind == "not_found":
+            raise DatasetVersionNotFoundError()
+        if outcome.kind == "raw_metadata_mismatch":
+            raise RawMetadataMismatchError()
+        if outcome.kind == "lease_busy":
+            raise IngestionLeaseBusyError()
+        if outcome.kind == "backoff_active":
+            raise IngestionBackoffActiveError()
+        if outcome.kind == "generation_limit_exceeded":
+            raise IngestionGenerationLimitExceededError()
+        if outcome.kind == "attempt_limit_exceeded":
+            raise IngestionAttemptLimitExceededError()
+        if outcome.kind == "already_terminal":
+            assert outcome.current_status is not None
+            return ClaimAttemptAlreadyTerminalResponse(current_status=outcome.current_status)
+        if outcome.kind == "stale_generation":
+            assert outcome.current_generation is not None
+            return ClaimAttemptStaleGenerationResponse(
+                current_generation=outcome.current_generation
+            )
+
+        assert (
+            outcome.attempt_id is not None
+            and outcome.lease_token is not None
+            and outcome.expires_at is not None
+            and outcome.now is not None
+            and outcome.attempt_number is not None
+            and outcome.file_format is not None
+            and outcome.raw_sha256 is not None
+            and outcome.raw_size is not None
+            and outcome.workspace_id is not None
+            and outcome.dataset_id is not None
+            and outcome.dataset_version_id is not None
+            and outcome.created_at is not None
+        )
+        attempt_id = outcome.attempt_id
+        lease_token = outcome.lease_token
+        expires_at = outcome.expires_at
+        now = outcome.now
+        attempt_number = outcome.attempt_number
+        file_format = outcome.file_format
+        raw_sha256 = outcome.raw_sha256
+        raw_size = outcome.raw_size
+        ws_id = outcome.workspace_id
+        ds_id = outcome.dataset_id
+        ver_id = outcome.dataset_version_id
+        created_at = outcome.created_at
 
         scopes = self._scopes_for_format(file_format)
         capability_token = self._auth.mint_capability_token(
@@ -913,7 +1009,9 @@ class DatasetIngestionService:
             )
             raise StorageWriteFailedError() from exc
 
-        # TX B: confirm lease still held; otherwise park staged object for Reaper cleanup.
+        # TX B: confirm lease still held; otherwise durably park staged object
+        # for Reaper cleanup and COMMIT before raising IngestionLeaseLostError.
+        tx_b_outcome: Literal["committed", "artifact_invalid", "lease_lost"]
         try:
             async with self._session_factory() as session, session.begin():
                 now = await _db_clock_now(session)
@@ -932,24 +1030,36 @@ class DatasetIngestionService:
                     )
                 ).scalar_one_or_none()
                 if artifact is None:
-                    raise IngestionArtifactInvalidError()
-                lease_valid = (
-                    version is not None
-                    and version.ingestion_lease_owner == claims.lease_token
-                    and version.ingestion_lease_expires_at is not None
-                    and version.ingestion_lease_expires_at > now
-                )
-                artifact.sha256 = meta.sha256
-                artifact.size_bytes = meta.size_bytes
-                artifact.updated_at = now
-                if not lease_valid:
-                    artifact.status = "pending_delete"
-                    artifact.last_error_code = "LEASE_LOST"
+                    tx_b_outcome = "artifact_invalid"
+                else:
+                    lease_valid = (
+                        version is not None
+                        and version.status
+                        in (
+                            DatasetVersionStatus.VALIDATING.value,
+                            DatasetVersionStatus.CONVERTING.value,
+                        )
+                        and version.ingestion_lease_owner == claims.lease_token
+                        and version.ingestion_lease_expires_at is not None
+                        and version.ingestion_lease_expires_at > now
+                    )
+                    artifact.sha256 = meta.sha256
+                    artifact.size_bytes = meta.size_bytes
+                    artifact.updated_at = now
+                    if not lease_valid:
+                        artifact.status = "pending_delete"
+                        artifact.last_error_code = "LEASE_LOST"
+                        tx_b_outcome = "lease_lost"
+                    else:
+                        tx_b_outcome = "committed"
                     await session.flush()
-                    raise IngestionLeaseLostError()
-                await session.flush()
         except SQLAlchemyError as exc:
             raise IngestionDbUnavailableError() from exc
+
+        if tx_b_outcome == "artifact_invalid":
+            raise IngestionArtifactInvalidError()
+        if tx_b_outcome == "lease_lost":
+            raise IngestionLeaseLostError()
 
         self._metrics.observe("processing_output_bytes", float(meta.size_bytes), converted="true")
         logger.info(

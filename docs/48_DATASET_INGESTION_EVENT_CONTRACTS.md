@@ -239,7 +239,8 @@
 - **Limit:** `DEFAULT_MAX_PARQUET_OUTPUT_BYTES` (`512 MiB`), обязательные `Content-Length` и `X-Content-SHA256`.
 - **Response `200`:** `{"artifact_id": "uuid", "parquet_sha256": "hex64", "parquet_file_size_bytes": 12345}`.
 - **Errors:** `401`, `403`, `409 LEASE_LOST`, `413 PROCESSING_OUTPUT_TOO_LARGE`, `422 INTEGRITY_MISMATCH`, `503 STORAGE_WRITE_FAILED`.
-- **TX A → Storage → TX B:** `INSERT dataset_ingestion_artifacts(status='staging', storage_key=parquet_key, attempt_lease_token=lease_token)` **до** `put_object()`; при потере lease в TX B строка переводится в `pending_delete` для Reaper'а.
+- **TX A → Storage → TX B:** `INSERT dataset_ingestion_artifacts(status='staging', storage_key=parquet_key, attempt_lease_token=lease_token)` **до** `put_object()`; при потере lease в TX B (или невалидном статусе версии) строка атомарно переводится в `pending_delete` с `last_error_code='LEASE_LOST'` и **коммитится до** возврата `409 LEASE_LOST` (исключение не откатывает очистку).
+- **Транзакционный контракт `claim_attempt()`:** все изменения состояния (переход в `failed` при `ATTEMPT_LIMIT_EXCEEDED`/`GENERATION_LIMIT_EXCEEDED`, создание отсутствующего retry-события `OutboxEvent(available_at=ingestion_next_attempt_at)` при `409 BACKOFF_ACTIVE`) фиксируются (`COMMIT`) **до** маппинга внутреннего результата `_ClaimTxOutcome` в HTTP-исключение (`409`). При ошибке БД до коммита выполняется полный откат.
 
 ### 5.6. `POST /internal/v1/ingestion/attempts/{attempt_id}/complete` (Durable Idempotent Completion!)
 - **Auth:** Bearer `capability_token` (scope `complete`). **Limit:** `1 MiB` (`schema_json`, `allow_nan=False`, без примеров строк).

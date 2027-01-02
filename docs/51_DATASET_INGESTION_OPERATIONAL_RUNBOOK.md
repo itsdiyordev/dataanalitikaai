@@ -63,7 +63,7 @@ ORDER BY created_at ASC
 LIMIT 50;
 ```
 
-### 3.3. Неочищенные orphan-артефакты
+### 3.3. Неочищенные и осиротевшие артефакты (`staging` / `pending_delete`)
 ```sql
 SELECT id, dataset_version_id, status, delete_attempt_count,
        last_error_code, created_at, updated_at
@@ -72,6 +72,11 @@ WHERE status IN ('staging', 'pending_delete')
 ORDER BY updated_at ASC
 LIMIT 50;
 ```
+> Примечание: строки со `status='staging'` и `dataset_version_id IS NULL` (после удаления версии и FK `ON DELETE SET NULL`), терминальной версией или потерянной/истёкшей арендой автоматически обнаруживаются `IngestionReaper._park_one_orphan_staging_artifact()`, переводятся в `pending_delete`, проходят reference check и безопасно удаляются вне транзакции БД. Активные артефакты живого воркера не затрагиваются. Уже отсутствующие в хранилище объекты переводятся в `status='deleted'` с `last_error_code='ALREADY_MISSING'`.
+
+### 3.4. Временная квота `taskiq_worker`
+- `WorkerTempStore.reserve()` атомарно резервирует совокупный объём (для CSV учитываются `.raw` и ожидаемый `.parquet`) против `INGESTION_MAX_TEMP_BYTES` и фактического свободного места (`shutil.disk_usage`).
+- При исчерпании квоты или диска воркер возвращает `STORAGE_WRITE_FAILED` (`retryable=true`), освобождая резерв в `finally`. При росте таких событий проверить `INGESTION_MAX_TEMP_BYTES`, размер `/tmp` volume и конкурентность воркера.
 
 ---
 

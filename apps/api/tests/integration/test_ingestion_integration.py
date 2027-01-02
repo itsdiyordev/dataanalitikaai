@@ -31,7 +31,7 @@ from alembic import command
 from alembic.config import Config
 from redis.asyncio import Redis
 from sqlalchemy import select, text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from autonomous_data_analyst.bootstrap.config import AppEnv, Settings
@@ -56,6 +56,7 @@ from autonomous_data_analyst.modules.datasets.ingestion_errors import (
     CompletionPayloadMismatchError,
     IngestionAttemptLimitExceededError,
     IngestionBackoffActiveError,
+    IngestionDbUnavailableError,
     IngestionGenerationLimitExceededError,
     IngestionLeaseBusyError,
     IngestionLeaseLostError,
@@ -77,6 +78,7 @@ from autonomous_data_analyst.modules.datasets.ingestion_service import (
 )
 from autonomous_data_analyst.modules.datasets.models import (
     Dataset,
+    DatasetIngestionArtifact,
     DatasetVersion,
 )
 from autonomous_data_analyst.modules.datasets.repository import DatasetRepository
@@ -808,6 +810,609 @@ def test_conc_01_to_10_reaper_fail_backoff_and_orphans(tmp_path: Path) -> None:
                 assert v2_after.status == DatasetVersionStatus.FAILED.value
                 assert v2_after.error_code == "GENERATION_LIMIT_EXCEEDED"
         finally:
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_blocker01_claim_attempt_transaction_safety(tmp_path: Path) -> None:
+    """BLOCKER-01 regression tests A1-A4 verified via fresh PostgreSQL sessions."""
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        settings = _make_settings(
+            tmp_path / "storage_b01",
+            INGESTION_MAX_ATTEMPTS=2,
+            INGESTION_MAX_TOTAL_GENERATIONS=3,
+        )
+        storage = create_storage_backend(settings)
+        auth = _make_auth()
+        mgr = DatabaseManager.from_settings(settings)
+        audit = AuditService(AuditRepository())
+        svc = DatasetIngestionService(
+            settings=settings,
+            session_factory=mgr.session_factory,
+            storage=storage,
+            auth_service=auth,
+            audit_service=audit,
+        )
+        try:
+            # ------------------------------------------------------------------
+            # A1: Attempt limit exhausted -> durable 'failed' persisted
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx1, ds1, ver1 = await _seed_version(s, storage)
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET ingestion_attempt_count = 2, ingestion_lease_owner = NULL, "
+                        "    ingestion_lease_expires_at = NULL, ingestion_next_attempt_at = NULL "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": ver1.id},
+                )
+            with pytest.raises(IngestionAttemptLimitExceededError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx1.workspace_id,
+                        dataset_id=ds1.id,
+                        dataset_version_id=ver1.id,
+                        worker_id="w-a1",
+                        expected_raw_sha256=ver1.sha256 or "",
+                        expected_raw_file_size_bytes=ver1.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+            async with mgr.session_factory() as fresh:
+                v1_db = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver1.id))
+                ).scalar_one()
+                assert v1_db.status == DatasetVersionStatus.FAILED.value
+                assert v1_db.error_code == "ATTEMPT_LIMIT_EXCEEDED"
+                assert v1_db.ingestion_last_error_code == "ATTEMPT_LIMIT_EXCEEDED"
+                assert v1_db.ingestion_attempt_count == 2
+                assert v1_db.ingestion_completed_at is not None
+                assert v1_db.ingestion_lease_owner is None
+                assert v1_db.ingestion_next_attempt_at is None
+
+            # ------------------------------------------------------------------
+            # A2: Generation limit exhausted during backoff w/ missing outbox
+            # ------------------------------------------------------------------
+            future_retry = datetime.now(UTC) + timedelta(minutes=5)
+            async with mgr.session_factory() as s, s.begin():
+                ctx2, ds2, ver2 = await _seed_version(s, storage)
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver2.id},
+                )
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET status = 'uploaded', ingestion_attempt_count = 1, "
+                        "    ingestion_generation_count = 3, ingestion_lease_owner = NULL, "
+                        "    ingestion_lease_expires_at = NULL, "
+                        "    ingestion_next_attempt_at = :retry_at "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": ver2.id, "retry_at": future_retry},
+                )
+            with pytest.raises(IngestionGenerationLimitExceededError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx2.workspace_id,
+                        dataset_id=ds2.id,
+                        dataset_version_id=ver2.id,
+                        worker_id="w-a2",
+                        expected_raw_sha256=ver2.sha256 or "",
+                        expected_raw_file_size_bytes=ver2.file_size_bytes or 1,
+                        generation=3,
+                    )
+                )
+            async with mgr.session_factory() as fresh:
+                v2_db = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver2.id))
+                ).scalar_one()
+                assert v2_db.status == DatasetVersionStatus.FAILED.value
+                assert v2_db.error_code == "GENERATION_LIMIT_EXCEEDED"
+                assert v2_db.ingestion_generation_count == 3
+                assert v2_db.ingestion_completed_at is not None
+                pending_cnt = (
+                    await fresh.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE aggregate_id = :vid AND published_at IS NULL "
+                            "  AND dead_lettered_at IS NULL"
+                        ),
+                        {"vid": ver2.id},
+                    )
+                ).scalar_one()
+                assert pending_cnt == 0
+
+            # ------------------------------------------------------------------
+            # A3: Missing retry event during active backoff -> durably created
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx3, ds3, ver3 = await _seed_version(s, storage)
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver3.id},
+                )
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET status = 'uploaded', ingestion_attempt_count = 1, "
+                        "    ingestion_generation_count = 1, ingestion_lease_owner = NULL, "
+                        "    ingestion_lease_expires_at = NULL, "
+                        "    ingestion_next_attempt_at = :retry_at "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": ver3.id, "retry_at": future_retry},
+                )
+            with pytest.raises(IngestionBackoffActiveError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx3.workspace_id,
+                        dataset_id=ds3.id,
+                        dataset_version_id=ver3.id,
+                        worker_id="w-a3",
+                        expected_raw_sha256=ver3.sha256 or "",
+                        expected_raw_file_size_bytes=ver3.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+            async with mgr.session_factory() as fresh:
+                v3_db = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver3.id))
+                ).scalar_one()
+                assert v3_db.status == DatasetVersionStatus.UPLOADED.value
+                assert v3_db.ingestion_generation_count == 2
+                ev3 = (
+                    await fresh.execute(
+                        select(OutboxEvent).where(
+                            OutboxEvent.aggregate_id == ver3.id,
+                            OutboxEvent.published_at.is_(None),
+                            OutboxEvent.dead_lettered_at.is_(None),
+                        )
+                    )
+                ).scalar_one()
+                assert ev3.payload["generation"] == 2
+                assert ev3.payload["attempt_reason"] == "recovery_requeue"
+                assert ev3.next_attempt_at is not None
+                assert abs((ev3.next_attempt_at - future_retry).total_seconds()) < 1.0
+
+            # ------------------------------------------------------------------
+            # A4: Injected DB failure before commit -> full rollback, safe retry
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx4, ds4, ver4 = await _seed_version(s, storage)
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver4.id},
+                )
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET status = 'uploaded', ingestion_attempt_count = 1, "
+                        "    ingestion_generation_count = 1, ingestion_lease_owner = NULL, "
+                        "    ingestion_lease_expires_at = NULL, "
+                        "    ingestion_next_attempt_at = :retry_at "
+                        "WHERE id = :vid"
+                    ),
+                    {"vid": ver4.id, "retry_at": future_retry},
+                )
+
+            class _FailingOutboxProducer(OutboxProducer):
+                async def append_event(self, session: Any, event: Any, **kwargs: Any) -> Any:
+                    raise OperationalError("INSERT", {}, Exception("simulated commit failure"))
+
+            failing_svc = DatasetIngestionService(
+                settings=settings,
+                session_factory=mgr.session_factory,
+                storage=storage,
+                auth_service=auth,
+                outbox_producer=_FailingOutboxProducer(),
+                audit_service=audit,
+            )
+            with pytest.raises(IngestionDbUnavailableError):
+                await failing_svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx4.workspace_id,
+                        dataset_id=ds4.id,
+                        dataset_version_id=ver4.id,
+                        worker_id="w-a4",
+                        expected_raw_sha256=ver4.sha256 or "",
+                        expected_raw_file_size_bytes=ver4.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+            async with mgr.session_factory() as fresh:
+                v4_db = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver4.id))
+                ).scalar_one()
+                assert v4_db.ingestion_generation_count == 1
+                assert v4_db.status == DatasetVersionStatus.UPLOADED.value
+                pending4 = (
+                    await fresh.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE aggregate_id = :vid AND published_at IS NULL "
+                            "  AND dead_lettered_at IS NULL"
+                        ),
+                        {"vid": ver4.id},
+                    )
+                ).scalar_one()
+                assert pending4 == 0
+
+            # Subsequent retry succeeds cleanly and persists recovery event.
+            with pytest.raises(IngestionBackoffActiveError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx4.workspace_id,
+                        dataset_id=ds4.id,
+                        dataset_version_id=ver4.id,
+                        worker_id="w-a4",
+                        expected_raw_sha256=ver4.sha256 or "",
+                        expected_raw_file_size_bytes=ver4.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+            async with mgr.session_factory() as fresh:
+                v4_after = (
+                    await fresh.execute(select(DatasetVersion).where(DatasetVersion.id == ver4.id))
+                ).scalar_one()
+                assert v4_after.ingestion_generation_count == 2
+                pending4_after = (
+                    await fresh.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE aggregate_id = :vid AND published_at IS NULL "
+                            "  AND dead_lettered_at IS NULL"
+                        ),
+                        {"vid": ver4.id},
+                    )
+                ).scalar_one()
+                assert pending4_after == 1
+        finally:
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_blocker02_artifact_cleanup_and_orphan_reaper(tmp_path: Path) -> None:
+    """BLOCKER-02 regression tests B1-B5 verified via real PostgreSQL + Storage."""
+    import psycopg
+
+    _ensure_migrated()
+    assert TEST_DB_URL is not None
+    sync_dsn = TEST_DB_URL.replace("postgresql+psycopg://", "postgresql://", 1)
+
+    async def scenario() -> None:
+        settings = _make_settings(tmp_path / "storage_b02")
+        storage = create_storage_backend(settings)
+        auth = _make_auth()
+        mgr = DatabaseManager.from_settings(settings)
+        reaper = IngestionReaper(
+            settings=settings, session_factory=mgr.session_factory, storage=storage
+        )
+        try:
+            created_user_ids: list[UUID] = []
+            created_ver_ids: list[UUID] = []
+            created_art_ids: list[UUID] = []
+            # ------------------------------------------------------------------
+            # B1: Lease lost after physical write in TX B -> pending_delete committed
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx1, ds1, ver1 = await _seed_version(s, storage)
+                created_user_ids.append(ctx1.user_id)
+                created_ver_ids.append(ver1.id)
+            svc_real = DatasetIngestionService(
+                settings=settings,
+                session_factory=mgr.session_factory,
+                storage=storage,
+                auth_service=auth,
+            )
+            claimed1 = await svc_real.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx1.workspace_id,
+                    dataset_id=ds1.id,
+                    dataset_version_id=ver1.id,
+                    worker_id="w-b1",
+                    expected_raw_sha256=ver1.sha256 or "",
+                    expected_raw_file_size_bytes=ver1.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert claimed1.decision == "claimed"
+            claims1 = auth.verify_capability_token(
+                authorization_header=f"Bearer {claimed1.capability_token}",
+                expected_attempt_id=claimed1.attempt_id,
+                required_scope="parquet:write",
+            )
+            pq_bytes = b"PAR1fake-parquet-payloadPAR1"
+            pq_sha = hashlib.sha256(pq_bytes).hexdigest()
+
+            class _LeaseExpiringStorageProxy:
+                def __init__(self, inner: LocalFilesystemStorageBackend, vid: UUID) -> None:
+                    self._inner = inner
+                    self._vid = vid
+
+                def put_object(self, *args: Any, **kwargs: Any) -> Any:
+                    meta = self._inner.put_object(*args, **kwargs)
+                    with psycopg.connect(sync_dsn, autocommit=True) as conn:
+                        conn.execute(
+                            "UPDATE public.dataset_versions "
+                            "SET ingestion_lease_expires_at = clock_timestamp() - interval '5s' "
+                            "WHERE id = %s",
+                            (self._vid,),
+                        )
+                    return meta
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            svc_race = DatasetIngestionService(
+                settings=settings,
+                session_factory=mgr.session_factory,
+                storage=_LeaseExpiringStorageProxy(storage, ver1.id),  # type: ignore[arg-type]
+                auth_service=auth,
+            )
+
+            async def _pq_gen() -> AsyncIterator[bytes]:
+                yield pq_bytes
+
+            with pytest.raises(IngestionLeaseLostError):
+                await svc_race.stage_parquet_artifact(
+                    claims1,
+                    expected_sha256=pq_sha,
+                    declared_size=len(pq_bytes),
+                    chunks=_pq_gen(),
+                )
+
+            async with mgr.session_factory() as fresh:
+                art1 = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.dataset_version_id == ver1.id
+                        )
+                    )
+                ).scalar_one()
+                assert art1.status == "pending_delete"
+                assert art1.last_error_code == "LEASE_LOST"
+                assert art1.sha256 == pq_sha
+                assert art1.size_bytes == len(pq_bytes)
+                art1_key = StorageObjectKey.parse(art1.storage_key)
+                assert storage.exists(art1_key)
+
+            sweep1 = await reaper.run_once()
+            assert sweep1.deleted_artifacts >= 1
+            assert not storage.exists(art1_key)
+            async with mgr.session_factory() as fresh:
+                art1_after = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == art1.id
+                        )
+                    )
+                ).scalar_one()
+                assert art1_after.status == "deleted"
+
+            # ------------------------------------------------------------------
+            # B2: DatasetVersion deleted before cleanup -> FK SET NULL orphan cleaned
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx2, ds2, ver2 = await _seed_version(s, storage)
+                created_user_ids.append(ctx2.user_id)
+                orphan_key = StorageObjectKey.generate()
+                storage.put_object(
+                    [b"PAR1orphanPAR1"],
+                    key=orphan_key,
+                    content_type="application/vnd.apache.parquet",
+                )
+                orphan_id = uuid4()
+                created_art_ids.append(orphan_id)
+                s.add(
+                    DatasetIngestionArtifact(
+                        id=orphan_id,
+                        dataset_version_id=ver2.id,
+                        workspace_id=ctx2.workspace_id,
+                        storage_key=orphan_key.value,
+                        artifact_kind="parquet_normalized",
+                        attempt_lease_token=uuid4(),
+                        status="staging",
+                        created_at=datetime.now(UTC),
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+                await s.flush()
+                await s.execute(
+                    text("DELETE FROM public.dataset_versions WHERE id = :vid"),
+                    {"vid": ver2.id},
+                )
+            async with mgr.session_factory() as fresh:
+                art2_before = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == orphan_id
+                        )
+                    )
+                ).scalar_one()
+                assert art2_before.dataset_version_id is None
+                assert art2_before.status == "staging"
+
+            sweep2 = await reaper.run_once()
+            assert sweep2.parked_orphan_artifacts >= 1
+            assert sweep2.deleted_artifacts >= 1
+            assert not storage.exists(orphan_key)
+            async with mgr.session_factory() as fresh:
+                art2_after = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == orphan_id
+                        )
+                    )
+                ).scalar_one()
+                assert art2_after.status == "deleted"
+
+            # ------------------------------------------------------------------
+            # B3: Reaper idempotency (second run does nothing & raises no error)
+            # ------------------------------------------------------------------
+            sweep3 = await reaper.run_once()
+            assert sweep3.parked_orphan_artifacts == 0
+            assert sweep3.deleted_artifacts == 0
+            async with mgr.session_factory() as fresh:
+                art2_still = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == orphan_id
+                        )
+                    )
+                ).scalar_one()
+                assert art2_still.status == "deleted"
+
+            # ------------------------------------------------------------------
+            # B4: Concurrent Reaper does NOT delete active worker's staging artifact
+            # ------------------------------------------------------------------
+            async with mgr.session_factory() as s, s.begin():
+                ctx4, ds4, ver4 = await _seed_version(s, storage)
+                created_user_ids.append(ctx4.user_id)
+                created_ver_ids.append(ver4.id)
+                created_user_ids.append(ctx4.user_id)
+                created_ver_ids.append(ver4.id)
+            claimed4 = await svc_real.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx4.workspace_id,
+                    dataset_id=ds4.id,
+                    dataset_version_id=ver4.id,
+                    worker_id="w-b4",
+                    expected_raw_sha256=ver4.sha256 or "",
+                    expected_raw_file_size_bytes=ver4.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert claimed4.decision == "claimed"
+            active_key = StorageObjectKey.generate()
+            storage.put_object(
+                [b"PAR1activePAR1"],
+                key=active_key,
+                content_type="application/vnd.apache.parquet",
+            )
+            active_art_id = uuid4()
+            created_art_ids.append(active_art_id)
+            async with mgr.session_factory() as s, s.begin():
+                s.add(
+                    DatasetIngestionArtifact(
+                        id=active_art_id,
+                        dataset_version_id=ver4.id,
+                        workspace_id=ctx4.workspace_id,
+                        storage_key=active_key.value,
+                        artifact_kind="parquet_normalized",
+                        attempt_lease_token=claimed4.lease_token,
+                        status="staging",
+                        created_at=datetime.now(UTC),
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+            sweep4 = await reaper.run_once()
+            assert sweep4.parked_orphan_artifacts == 0
+            assert sweep4.deleted_artifacts == 0
+            assert storage.exists(active_key)
+            async with mgr.session_factory() as fresh:
+                art4 = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == active_art_id
+                        )
+                    )
+                ).scalar_one()
+                assert art4.status == "staging"
+
+            # ------------------------------------------------------------------
+            # B5: Storage object already missing -> terminal deleted
+            # ------------------------------------------------------------------
+            missing_key = StorageObjectKey.generate()
+            missing_art_id = uuid4()
+            created_art_ids.append(missing_art_id)
+            async with mgr.session_factory() as s, s.begin():
+                s.add(
+                    DatasetIngestionArtifact(
+                        id=missing_art_id,
+                        dataset_version_id=None,
+                        workspace_id=ctx4.workspace_id,
+                        storage_key=missing_key.value,
+                        artifact_kind="parquet_normalized",
+                        attempt_lease_token=uuid4(),
+                        status="pending_delete",
+                        last_error_code="LEASE_LOST",
+                        created_at=datetime.now(UTC),
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+            assert not storage.exists(missing_key)
+            sweep5 = await reaper.run_once()
+            assert sweep5.deleted_artifacts == 1
+            async with mgr.session_factory() as fresh:
+                art5 = (
+                    await fresh.execute(
+                        select(DatasetIngestionArtifact).where(
+                            DatasetIngestionArtifact.id == missing_art_id
+                        )
+                    )
+                ).scalar_one()
+                assert art5.status == "deleted"
+                assert art5.last_error_code == "ALREADY_MISSING"
+        finally:
+            async with mgr.session_factory() as s, s.begin():
+                if created_art_ids:
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_ingestion_artifacts "
+                            "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_art_ids},
+                    )
+                if created_ver_ids:
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_ingestion_artifacts "
+                            "WHERE dataset_version_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.outbox_events "
+                            "WHERE aggregate_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                    await s.execute(
+                        text(
+                            "DELETE FROM public.dataset_versions "
+                            "WHERE id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": created_ver_ids},
+                    )
+                if created_user_ids:
+                    await s.execute(
+                        text("DELETE FROM public.users WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                        {"ids": created_user_ids},
+                    )
             await mgr.dispose()
 
     _run(scenario())

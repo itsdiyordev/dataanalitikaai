@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4 audit remediation]` — 2027-01-02 (TASK 2.4 — Independent Audit Remediation: Transaction Safety, Artifact Recovery & Worker Quota)
+
+> *Ремедиация на baseline `f12daad` по итогам независимого аудита `TASK 2.4`. Закрыты `BLOCKER-01`, `BLOCKER-02` и замечание по совокупной временной квоте воркера. Решения `ING-DEC-01`–`ING-DEC-06` не изменялись (`APPROVED`); `OD-006`, `OD-008` и `OD-014` остаются `OPEN`. TASK 2.5 не начата.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **BLOCKER-01 (`claim_attempt()` transaction rollback, `ingestion_service.py`):** введён внутренний результат `_ClaimTxOutcome`; все мутации внутри `session.begin()` (терминальный переход `failed` при `ATTEMPT_LIMIT_EXCEEDED`/`GENERATION_LIMIT_EXCEEDED` и вставка недостающего retry-события `OutboxEvent(available_at=...)` при `BACKOFF_ACTIVE`) теперь **коммитятся до** возбуждения HTTP-исключений (`409`).
+- **BLOCKER-02 (`stage_parquet_artifact()` TX B + `IngestionReaper` orphan recovery):** в TX B при потере lease (или нетерминальном нарушении статуса версии) статус `pending_delete` и `last_error_code='LEASE_LOST'` **коммитятся до** возбуждения `IngestionLeaseLostError`. `IngestionReaper` расширен ограниченным сканером `_park_one_orphan_staging_artifact()` (канонический порядок блокировок `dataset_versions -> dataset_ingestion_artifacts`, `FOR UPDATE SKIP LOCKED`), обнаруживающим `staging`-артефакты с `dataset_version_id IS NULL` (после `ON DELETE SET NULL`), терминальной версией/удалённым датасетом или потерянной/истёкшей/чужой арендой, не затрагивая артефакты активного воркера; уже отсутствующие объекты переводятся в `deleted` (`ALREADY_MISSING`), финальный `UPDATE` ограничен `WHERE status = 'pending_delete'`.
+- **Worker aggregate temp quota (`temp_store.py`, `runner.py`):** добавлен `TempReservation` и потокобезопасное (`threading.Lock`) атомарное резервирование совокупного объёма `WorkerTempStore.reserve()` с проверкой фактического свободного места (`shutil.disk_usage`), учётом `.raw` + `.parquet` для CSV, идемпотентным `release()` и освобождением в `finally`/`__exit__` без неограниченного реестра в памяти.
+- **Регрессионные тесты:** добавлены `A1`–`A4` и `B1`–`B5` в `apps/api/tests/integration/test_ingestion_integration.py` (реальный PG 18.7 + `StorageBackend`), а также `C1`–`C5` в `workers/taskiq_worker/tests/unit/test_ingestion_worker.py`.
+- **Документация:** синхронизированы `docs/47`–`51`, `docs/13_CHANGELOG.md` и `README.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.4]` — 2027-01-02 (TASK 2.4 — Master Implementation: Complete Autonomous Dataset Ingestion Pipeline)
 
 > *Реализован полный асинхронный пайплайн инжестинга датасетов на утверждённом baseline `dc8e4c0` (`ING-DEC-01`–`ING-DEC-06` явно **APPROVED** Project Owner). Решения `OD-006` (Python sandbox), `OD-008` (XLSX) и `OD-014` (PostgreSQL RLS) остаются `OPEN`. Data Profiling, Data Quality, production DuckDB (`SEC-028`), Frontend analytics UI, S3-адаптер и LLM не реализованы.*

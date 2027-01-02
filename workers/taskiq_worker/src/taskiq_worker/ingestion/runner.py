@@ -265,10 +265,17 @@ class DatasetIngestionRunner:
         current_error_stage = "download"
 
         try:
-            required_temp = int(claim["raw_file_size_bytes"]) * (2 if file_format == "csv" else 1)
-            self._temp_store.check_free_space(max(required_temp, 1))
+            raw_size = max(int(claim["raw_file_size_bytes"]), 1)
+            if file_format == "csv":
+                estimated_pq = min(raw_size, max(limits.max_parquet_output_bytes, 1))
+                required_temp = raw_size + estimated_pq
+            else:
+                required_temp = raw_size
 
-            with self._temp_store.allocate_file(suffix=".raw") as raw_path:
+            with (
+                self._temp_store.reserve(required_temp),
+                self._temp_store.allocate_file(suffix=".raw") as raw_path,
+            ):
                 # Step 2: Stream raw input to seekable temp file
                 await self._client.download_raw_to_file(
                     attempt_id=attempt_id,

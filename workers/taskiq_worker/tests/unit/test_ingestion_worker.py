@@ -295,3 +295,149 @@ def test_parse_ingestion_envelope_rejects_xlsx_and_storage_key() -> None:
                 },
             }
         )
+
+
+def test_temp_quota_concurrent_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker aggregate temp quota regression tests C1-C5."""
+    import shutil
+    import threading
+    from collections import namedtuple
+
+    FakeUsage = namedtuple("FakeUsage", ["total", "used", "free"])
+
+    # C1: Concurrent quota reservation never exceeds max_total_bytes.
+    store = WorkerTempStore(base_dir=str(tmp_path / "c1"), max_total_bytes=1_000)
+    barrier = threading.Barrier(6)
+    lock = threading.Lock()
+    granted = 0
+    rejected = 0
+    peak_reserved = 0
+
+    def _worker() -> None:
+        nonlocal granted, rejected, peak_reserved
+        barrier.wait()
+        try:
+            with store.reserve(400):
+                with lock:
+                    granted += 1
+                    peak_reserved = max(peak_reserved, store.reserved_bytes)
+                time.sleep(0.03)
+        except TempQuotaExceededError:
+            with lock:
+                rejected += 1
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert granted == 2
+    assert rejected == 4
+    assert peak_reserved <= 1_000
+    assert store.reserved_bytes == 0
+
+    # C2: Deterministic rejection beyond remaining capacity.
+    r1 = store.reserve(700)
+    try:
+        assert store.reserved_bytes == 700
+        with pytest.raises(TempQuotaExceededError):
+            store.reserve(301)
+        assert store.reserved_bytes == 700
+        r2 = store.reserve(300)
+        try:
+            assert store.reserved_bytes == 1_000
+            with pytest.raises(TempQuotaExceededError):
+                store.reserve(1)
+        finally:
+            r2.release()
+    finally:
+        r1.release()
+    assert store.reserved_bytes == 0
+
+    # C3: Exception inside context manager releases reserved bytes cleanly.
+    with pytest.raises(RuntimeError, match="boom"), store.reserve(600):
+        assert store.reserved_bytes == 600
+        raise RuntimeError("boom")
+    assert store.reserved_bytes == 0
+
+    # C4: Repeated release is strictly idempotent and never goes negative.
+    ra = store.reserve(500)
+    rb = store.reserve(250)
+    assert store.reserved_bytes == 750
+    ra.release()
+    ra.release()
+    ra.release()
+    assert store.reserved_bytes == 250
+    rb.release()
+    rb.release()
+    assert store.reserved_bytes == 0
+
+    # C5: Actual disk exhaustion fails safely even when logical quota permits.
+    disk_store = WorkerTempStore(base_dir=str(tmp_path / "c5"), max_total_bytes=10_000_000)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: FakeUsage(10_000, 9_900, 100))
+    with pytest.raises(TempQuotaExceededError, match="free disk space"):
+        disk_store.reserve(500)
+    assert disk_store.reserved_bytes == 0
+
+    # C3 + C5 end-to-end through DatasetIngestionRunner (releases reservation & fails safely).
+    env = _make_envelope(file_format="csv", sha="b" * 64, size=500)
+    fail_codes: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/claim"):
+            return httpx.Response(
+                200,
+                json={
+                    "decision": "claimed",
+                    "attempt_id": str(uuid4()),
+                    "lease_token": str(uuid4()),
+                    "lease_expires_at": "2027-01-02T12:05:00Z",
+                    "capability_token": "tok",
+                    "file_format": "csv",
+                    "raw_sha256": "b" * 64,
+                    "raw_file_size_bytes": 500,
+                    "attempt_number": 1,
+                    "processing_limits": {"max_input_bytes": 10_000_000},
+                    "csv_options": {"delimiter": ","},
+                },
+            )
+        if req.url.path.endswith("/fail"):
+            import json
+
+            fail_codes.append(json.loads(req.read().decode("utf-8"))["error_code"])
+            return httpx.Response(
+                200,
+                json={
+                    "status": "retry_scheduled",
+                    "is_terminal": False,
+                    "next_attempt_at": "2027-01-02T12:05:00Z",
+                    "generation": 2,
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run_runner_c5() -> None:
+        client = InternalIngestionClient(
+            base_url="http://api.internal",
+            active_key_id="k1",
+            active_key="worker-secret-over-32-bytes-long-12345",
+            transport=httpx.MockTransport(_handler),
+        )
+        runner = DatasetIngestionRunner(
+            client=client,
+            temp_store=disk_store,
+            worker_id="w-c5",
+            processing_timeout_seconds=30,
+            heartbeat_interval_seconds=15,
+        )
+        out = await runner.run(env)
+        assert out.status == "retry_scheduled"
+        assert out.error_code == "STORAGE_WRITE_FAILED"
+        assert out.should_ack is True
+        assert fail_codes == ["STORAGE_WRITE_FAILED"]
+        assert disk_store.reserved_bytes == 0
+
+    asyncio.run(_run_runner_c5())
