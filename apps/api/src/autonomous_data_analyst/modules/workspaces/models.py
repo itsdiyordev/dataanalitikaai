@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -60,10 +61,21 @@ class Workspace(Base):
 
 
 class WorkspaceMembership(Base):
-    """Explicit database-backed membership tying a user and role to a workspace."""
+    """Explicit database-backed membership tying a user and role to a workspace.
+
+    Composite FK ``fk_workspace_memberships_workspace_owner`` enforces at the
+    PostgreSQL level that ``(workspace_id, user_id)`` matches
+    ``workspaces(id, owner_user_id)`` in the current personal-workspace model.
+    """
 
     __tablename__ = "workspace_memberships"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "user_id"],
+            ["workspaces.id", "workspaces.owner_user_id"],
+            name="fk_workspace_memberships_workspace_owner",
+            ondelete="CASCADE",
+        ),
         UniqueConstraint(
             "workspace_id",
             "user_id",
@@ -81,16 +93,8 @@ class WorkspaceMembership(Base):
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
-    workspace_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    user_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    workspace_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'owner'"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'active'"))
     created_at: Mapped[CreatedAtUTC]

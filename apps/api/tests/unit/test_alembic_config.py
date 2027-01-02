@@ -28,8 +28,8 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
     _ = capsys
     cfg = _make_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0004_workspaces_and_memberships"]
-    assert len(list(scripts.walk_revisions())) == 4
+    assert scripts.get_heads() == ["0005_enforce_workspace_owner_fk"]
+    assert len(list(scripts.walk_revisions())) == 5
     metadata = get_target_metadata()
     assert metadata is Base.metadata
     assert {
@@ -40,5 +40,20 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
         "workspaces",
         "workspace_memberships",
     }.issubset(metadata.tables.keys())
+    membership_fks = {
+        fk.name: (
+            [el.parent.name for el in fk.elements],
+            [el.target_fullname for el in fk.elements],
+            fk.ondelete,
+        )
+        for fk in metadata.tables["workspace_memberships"].foreign_key_constraints
+    }
+    assert membership_fks == {
+        "fk_workspace_memberships_workspace_owner": (
+            ["workspace_id", "user_id"],
+            ["workspaces.id", "workspaces.owner_user_id"],
+            "CASCADE",
+        )
+    }
     command.heads(cfg)
     command.history(cfg)

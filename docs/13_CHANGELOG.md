@@ -6,6 +6,18 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.9.1]` — 2027-01-02 (TASK 1.9.1 — Personal Workspace Owner Membership Integrity)
+
+> *Инвариант владения персональным workspace закреплён на уровне PostgreSQL составным внешним ключом `fk_workspace_memberships_workspace_owner` (`0005_enforce_workspace_owner_fk`).*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Миграция Alembic `0005_enforce_workspace_owner_fk`:** перед применением проверяет согласованность всех существующих строк `workspace_memberships` с `workspaces(id, owner_user_id)` (при нарушениях явно падает с `integrity_constraint_violation` без молчаливого изменения данных), добавляет составной FK `fk_workspace_memberships_workspace_owner` (`ON DELETE CASCADE`) и удаляет дублирующие одиночные FK `fk_workspace_memberships_workspace_id_workspaces` и `fk_workspace_memberships_user_id_users`. При `downgrade()` восстанавливает исходные FK ревизии `0004`.
+- **ORM-метаданные (`modules/workspaces/models.py`):** модель `WorkspaceMembership` синхронизирована с миграцией `0005`.
+- **Тесты:** добавлен регрессионный тест `test_composite_owner_fk_rejects_mismatched_owner_and_preserves_cascades` (сценарий деактивации владельца + попытка вставки чужого `owner`, проверка `pg_constraint`, каскадные удаления, fail-safe отклонение несогласованных исторических строк, downgrade/re-upgrade `0005 ↔ 0004`).
+- **Документация:** обновлены [41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md](./41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md) и `README.md`.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.9]` — 2027-01-02 (TASK 1.9 — Personal Workspace, Membership & Authorization Context)
 
 > *Реализована основа персонального workspace, членства и `WorkspaceContext` (`FR-086`, `MOD-29`) с миграцией `0004_workspaces_and_memberships` и атомарной регистрацией.*

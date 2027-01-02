@@ -104,10 +104,10 @@ def _run_alembic_auth_cycle(url: str) -> str:
         cfg = Config(str(API_ROOT / "alembic.ini"))
         command.upgrade(cfg, "head")
         # Verify reversible downgrade to 0002 preserves users/refresh_tokens/outbox_events,
-        # then re-upgrade to 0004 (head).
+        # then re-upgrade to 0005 (head).
         command.downgrade(cfg, "0002_create_identity_auth_tables")
         command.upgrade(cfg, "head")
-        return "0004_workspaces_and_memberships"
+        return "0005_enforce_workspace_owner_fk"
     finally:
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -176,7 +176,7 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                 rev = await conn.run_sync(
                     lambda sync_conn: MigrationContext.configure(sync_conn).get_current_revision()
                 )
-                assert rev == "0004_workspaces_and_memberships"
+                assert rev == "0005_enforce_workspace_owner_fk"
                 tables = set(
                     (
                         await conn.execute(
