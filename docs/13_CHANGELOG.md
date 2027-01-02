@@ -6,6 +6,21 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.4.0]` — 2027-01-02 (TASK 2.4.0 — Dataset Ingestion Pipeline Architecture & Integration Design)
+
+> ***DESIGN-ONLY** контрольная точка на принятом baseline `3c52e36` (`TASK 2.3.2`). Код приложения, миграции БД, зависимости, контракты и runtime-конфигурации НЕ изменялись. Решения `OD-006`, `OD-008` и `OD-014` остаются `OPEN`.*
+
+### Добавлено (Added — Documentation Only)
+- **[47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md](./47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md):** сквозная архитектура инжестинга, матрица ответственности, критические находки кода (коллизия raw vs Parquet `file_size_bytes`/`sha256`, разрыв `converting -> profiling -> ready`, изоляция `taskiq_worker` от PG/FS, отсутствие DLQ в `outbox_events`, ограничения `AuditAction`/`metadata`), границы безопасности `TB-0`–`TB-5`, план аддитивной миграции `0011`, оценка зависимостей, 9 событий/метрик наблюдаемости, реестр решений `ING-DEC-01`–`ING-DEC-06` и разбивка `TASK 2.4.1`–`2.4.6`.
+- **[48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md):** контракт `dataset.ingestion.requested` v1.0 (совместимый с `outbox_transport_envelope.v1.json`), `idempotency_key`, пропагация `correlation_id`, статическая запись `EVENT_TYPE_ROUTES`, спецификация Internal Ingestion Control & Artifact API (Option A), sequence-диаграммы.
+- **[49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md):** матрица 10 обязательных сценариев отказа, согласование 3 слоёв retry/backoff (Outbox / Redis PEL `XAUTOCLAIM` / Worker), lease fencing, DLQ, защита от потери ссылки `pending_parquet_storage_key` при повторе, восстановление после рестартов и карта владения транзакциями.
+- Обновлена навигация и актуальный статус в `README.md` (синхронизирован `TASK 2.3.2`, зафиксирован `DESIGN-ONLY` статус `TASK 2.4.0`).
+
+### Вне области
+- Реализация `TASK 2.4.1`–`2.4.6`, изменение миграций/зависимостей/runtime-конфигов, XLSX (`OD-008`), Data Profiling, production DuckDB (`SEC-028`), Frontend UI, LLM/AI.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.3.2]` — 2027-01-02 (TASK 2.3.2 — Final Config Validation Hardening)
 
 > *Исправлен последний дефект валидации конфигурации в `packages/tabular_processing/src/tabular_processing/models.py`: не-ASCII символы в `quote_char` и `escape_char` теперь отклоняются на этапе создания `CsvProcessingOptions` с `ProcessingConfigInvalidError`.*
