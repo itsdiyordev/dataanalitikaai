@@ -19,6 +19,9 @@ from autonomous_data_analyst.infrastructure.storage import create_storage_backen
 from autonomous_data_analyst.modules.identity import router as auth_router
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
 from autonomous_data_analyst.modules.identity.tokens import JWTService
+from autonomous_data_analyst.modules.workspaces.repository import WorkspaceRepository
+from autonomous_data_analyst.modules.workspaces.router import router as workspaces_router
+from autonomous_data_analyst.modules.workspaces.service import WorkspaceProvisioningService
 
 API_V1_PREFIX = "/api/v1"
 
@@ -28,11 +31,12 @@ logger = logging.getLogger("autonomous_data_analyst.lifecycle")
 def register_api_routers(app: FastAPI) -> None:
     """Register versioned API routers.
 
-    Domain module routers (workspaces, datasets, analyses, artifacts, audit,
-    settings) will be attached here in subsequent implementation tasks.
+    Domain module routers (datasets, analyses, artifacts, audit, settings) will
+    be attached here in subsequent implementation tasks.
     """
     api_v1_router = APIRouter(prefix=API_V1_PREFIX)
     api_v1_router.include_router(auth_router)
+    api_v1_router.include_router(workspaces_router)
     app.include_router(api_v1_router)
 
 
@@ -102,6 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if resolved_settings.jwt_signing_key is not None
         else None
     )
+    app.state.workspace_provisioner = WorkspaceProvisioningService(WorkspaceRepository())
 
     # Middleware runs in reverse order of registration: RequestContextMiddleware
     # is added last so it wraps CORS and every route with a trace ID and timing.

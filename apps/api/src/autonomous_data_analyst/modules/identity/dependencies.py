@@ -11,7 +11,10 @@ from autonomous_data_analyst.modules.identity.errors import (
     InvalidTokenError,
 )
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
-from autonomous_data_analyst.modules.identity.ports import AuthenticatedUser
+from autonomous_data_analyst.modules.identity.ports import (
+    AuthenticatedUser,
+    PersonalWorkspaceProvisioner,
+)
 from autonomous_data_analyst.modules.identity.rate_limit import (
     RedisRateLimiter,
     resolve_rate_limit_hmac_key,
@@ -54,12 +57,22 @@ def get_rate_limiter(request: Request) -> RedisRateLimiter:
     )
 
 
+def get_workspace_provisioner(request: Request) -> PersonalWorkspaceProvisioner:
+    provisioner: object = getattr(request.app.state, "workspace_provisioner", None)
+    if provisioner is None or not callable(
+        getattr(provisioner, "provision_personal_workspace", None)
+    ):
+        raise AuthNotConfiguredError("Workspace provisioning service is not configured.")
+    return provisioner  # type: ignore[return-value]
+
+
 def get_auth_service(
     request: Request,
     settings: Settings = Depends(get_app_settings),  # noqa: B008
     password_hasher: Argon2idPasswordHasher = Depends(get_password_hasher),  # noqa: B008
     jwt_service: JWTService = Depends(get_jwt_service),  # noqa: B008
     rate_limiter: RedisRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    workspace_provisioner: PersonalWorkspaceProvisioner = Depends(get_workspace_provisioner),  # noqa: B008
 ) -> AuthService:
     return AuthService(
         settings=settings,
@@ -68,6 +81,7 @@ def get_auth_service(
         password_hasher=password_hasher,
         token_service=jwt_service,
         rate_limiter=rate_limiter,
+        workspace_provisioner=workspace_provisioner,
     )
 
 

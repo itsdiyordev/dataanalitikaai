@@ -1,8 +1,8 @@
 # Autonomous AI Data Analyst Platform
 
-> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.8.1 — Authentication Concurrency & Security Hardening)`
+> **Статус проекта:** `Phase 1 — Architecture & Foundation (Task 1.9 — Personal Workspaces & Authorization Context)`
 >
-> Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, транспортная проба `platform.transport_probe`), **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5–1.7.5.1; **успешно проходит на `ubuntu-24.04`**, run `53245739461`) и **Authentication Foundation** (`modules/identity/`, TASK 1.8–1.8.1). Workspace/RBAC (`TASK 1.9`), Base Audit (`TASK 1.10`), DuckDB sandbox (`TASK 1.11`), Upload API, ECharts и S3-адаптер **не** реализованы.
+> Реализованы фундаменты **Backend** (`apps/api/`, TASK 1.3–1.3.1), **Frontend** (`apps/web/`, TASK 1.4), **PostgreSQL Database** (TASK 1.5–1.5.1), **Storage** (TASK 1.6–1.6.1), **Docker Compose / Redis / Taskiq Worker** (TASK 1.7–1.7.1.1), сквозной **Transactional Outbox → Outbox Dispatcher → Redis Streams → Taskiq Worker** (TASK 1.7.2–1.7.4.1, фикс heartbeat TASK 1.8.1.2), **GitHub Actions Linux CI** (`.github/workflows/ci.yml`, TASK 1.7.5–1.7.5.1; **успешно проходит на `ubuntu-24.04`**), **Authentication Foundation** (`modules/identity/`, TASK 1.8–1.8.1) и **Personal Workspace / Membership / `WorkspaceContext`** (`modules/workspaces/`, `FR-086`, TASK 1.9). Base Audit (`TASK 1.10`), DuckDB sandbox (`TASK 1.11`), Upload API, ECharts, S3-адаптер, PostgreSQL RLS (`OD-014`) и командный RBAC (`FR-087`, Phase 4) **не** реализованы.
 
 ---
 
@@ -20,10 +20,10 @@
 
 | Параметр | Значение |
 |---|---|
-| **Текущая задача** | Task 1.8.1 — Authentication Concurrency & Browser Security Hardening |
+| **Текущая задача** | Task 1.9 — Personal Workspace, Membership & Authorization Context Foundation |
 | **Версия baseline продуктов** | `v1.0.0-baseline` (утвержденная документация Phase 0, **не** релиз ПО) |
-| **Реализованные фундаменты** | Backend (`docs/26`), Frontend (`docs/27`), Database (`docs/28`), Storage (`docs/29`–`30`), Dev Infra / Redis / Taskiq (`docs/31`–`32`), Transactional Outbox & Dispatcher (`docs/33`–`37`), Linux CI (`docs/38`–`39`, зеленый на `ubuntu-24.04`), Authentication (`docs/40`) |
-| **Workspace/RBAC, Base Audit, Upload API, DuckDB, AI, ECharts** | Не реализованы (Phase 1 продолжается) |
+| **Реализованные фундаменты** | Backend (`docs/26`), Frontend (`docs/27`), Database (`docs/28`), Storage (`docs/29`–`30`), Dev Infra / Redis / Taskiq (`docs/31`–`32`), Transactional Outbox & Dispatcher (`docs/33`–`37`), Linux CI (`docs/38`–`39`, зеленый на `ubuntu-24.04`), Authentication (`docs/40`), Personal Workspace & `WorkspaceContext` (`docs/41`) |
+| **Base Audit, Upload API, DuckDB, AI, ECharts, RLS, Team RBAC** | Не реализованы (Phase 1 продолжается) |
 
 ---
 
@@ -32,7 +32,7 @@
 | Фаза | Название | Основное содержание | Статус |
 |---|---|---|---|
 | **Phase 0** | Product Discovery & Requirements | Требования, роли, user stories, каталог модулей, NFR, security baseline, AC, 8 ADR, аудит трассируемости, Owner Sign-Off | **Завершена как документационный baseline (`v1.0.0-baseline`)** |
-| **Phase 1** | Architecture & Foundation | Task 1.1–1.8.1: архитектура, структура, FastAPI, Next.js 16, PostgreSQL/Alembic, Storage, Compose/Redis/Taskiq, Outbox/Dispatcher, Linux CI, Authentication Foundation | **В работе (Phase 1 НЕ завершена)** |
+| **Phase 1** | Architecture & Foundation | Task 1.1–1.9: архитектура, структура, FastAPI, Next.js 16, PostgreSQL/Alembic, Storage, Compose/Redis/Taskiq, Outbox/Dispatcher, Linux CI, Auth, Personal Workspace & `WorkspaceContext` | **В работе (Phase 1 НЕ завершена)** |
 | **Phase 2** | Data Analyst MVP (Core, M1) | Загрузка файлов, валидация, Parquet, Profiling, Data Quality, DuckDB, Dataset Management, Dashboard | Не начата |
 | **Phase 3** | AI Intelligence Engine (MVP v1.0, M2) | LLM Gateway, Intent Classification, Query Planner, Text-to-SQL, SQLGlot Validation, Result Validation, графики и объяснения | Не начата |
 | **Phase 4** | Production Engineering & Security | RBAC, команды, изолированный Python sandbox (`MOD-13`), AI eval suite, observability, backup/recovery | Не начата |
@@ -86,6 +86,7 @@
 | 38 | [docs/38_LINUX_CI_AND_AUTOMATED_TESTING.md](./docs/38_LINUX_CI_AND_AUTOMATED_TESTING.md) | Linux CI foundation (`.github/workflows/ci.yml`), pinned actions, изоляция сред, E2E, `SIGTERM`, branch protection |
 | 39 | [docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md](./docs/39_CI_WORKFLOW_SECURITY_AND_VALIDATION.md) | Аудит `actionlint v1.7.12` / `ShellCheck v0.12.0`, YAML 1.2, `compose.ci.yml`, security hardening |
 | 40 | [docs/40_AUTHENTICATION_FOUNDATION.md](./docs/40_AUTHENTICATION_FOUNDATION.md) | Фундамент аутентификации (`BCM-01`, `OD-002`): Argon2id, JWT, refresh rotation, replay, CSRF, rate limit |
+| 41 | [docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md](./docs/41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md) | Персональный workspace (`FR-086`, `MOD-29`), членство, `WorkspaceContext`, атомарная регистрация, backfill `0004` |
 | Dev | [CONTRIBUTING.md](./CONTRIBUTING.md) | Правила именования, веток, коммитов, секретов, тестирования |
 | ADR | [docs/architecture/adr/ADR-001-mvp-scope.md](./docs/architecture/adr/ADR-001-mvp-scope.md) | 8 ADR: **6 ACCEPTED**, **2 ACCEPTED (PARTIAL SCOPE)** — `OD-006` и `OD-008` остаются `OPEN` |
 | Диаграммы | [docs/architecture/diagrams/01_c4_system_context.md](./docs/architecture/diagrams/01_c4_system_context.md) | 8 Mermaid-диаграмм (C4, Backend, Data Flow, AI Sequence, Outbox, Security, Deployment) |

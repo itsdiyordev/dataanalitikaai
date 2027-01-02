@@ -28,12 +28,17 @@ def test_alembic_metadata_and_outbox_revision_load_cleanly(
     _ = capsys
     cfg = _make_alembic_config()
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["0003_add_refresh_token_families"]
-    assert len(list(scripts.walk_revisions())) == 3
+    assert scripts.get_heads() == ["0004_workspaces_and_memberships"]
+    assert len(list(scripts.walk_revisions())) == 4
     metadata = get_target_metadata()
     assert metadata is Base.metadata
-    assert {"outbox_events", "users", "refresh_token_families", "refresh_tokens"}.issubset(
-        metadata.tables.keys()
-    )
+    assert {
+        "outbox_events",
+        "users",
+        "refresh_token_families",
+        "refresh_tokens",
+        "workspaces",
+        "workspace_memberships",
+    }.issubset(metadata.tables.keys())
     command.heads(cfg)
     command.history(cfg)

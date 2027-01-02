@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.1.0-dev-infra — TASK 1.9]` — 2027-01-02 (TASK 1.9 — Personal Workspace, Membership & Authorization Context)
+
+> *Реализована основа персонального workspace, членства и `WorkspaceContext` (`FR-086`, `MOD-29`) с миграцией `0004_workspaces_and_memberships` и атомарной регистрацией.*
+
+### Добавлено (Added)
+- **Модуль `modules/workspaces/`:** ORM `Workspace` и `WorkspaceMembership`, `WorkspaceRole.OWNER`, frozen `WorkspaceContext`, `require_workspace_role()`, `WorkspaceRepository`, `WorkspaceProvisioningService`, `WorkspaceService`, `get_current_workspace_context()`, `require_workspace_owner()`, `GET /api/v1/workspaces/current`.
+- **Порт DI (`modules/identity/ports.py`):** `PersonalWorkspaceProvisioner` (без импорта `workspaces` из `identity`). `AuthService.register()` атомарно коммитит `User + Workspace + Membership(owner)` в одной транзакции.
+- **Миграция Alembic `0004_workspaces_and_memberships`:** таблицы с частичными уникальными индексами (`uq_workspaces_personal_owner`, `uq_workspace_memberships_active_owner`), транзакционный backfill существующих пользователей, обратимый `downgrade()`.
+- **Тесты:** `tests/unit/test_workspaces_unit.py` + `tests/integration/test_workspaces_integration.py` (backfill, ограничения БД, rollback, конкурентная регистрация, cross-tenant изоляция, spoofing `X-Workspace-ID`/JWT, fail-closed состояния).
+- **Документация:** [41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md](./41_PERSONAL_WORKSPACES_AND_AUTHORIZATION.md), обновлен `README.md`.
+
+---
+
 ## `[0.1.0-dev-infra — TASK 1.8.1]` — 2027-01-02 (TASK 1.8.1 — Authentication Concurrency & Browser Security Hardening)
 
 > *Сериализация мутаций семейств refresh-токенов через `refresh_token_families`, keyed HMAC-SHA256 для Redis rate limiter, фиксация same-origin контракта и актуализация `README.md`.*

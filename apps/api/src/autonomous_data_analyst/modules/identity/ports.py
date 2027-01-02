@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 
@@ -104,4 +104,23 @@ class RateLimiter(Protocol):
         window_seconds: int,
     ) -> bool:
         """Atomically record one hit; return True if allowed, False if limit exceeded."""
+        ...
+
+
+class PersonalWorkspaceProvisioner(Protocol):
+    """Narrow port provisioning a personal workspace inside registration's transaction (FR-086).
+
+    Decouples ``modules/identity`` from concrete ``modules/workspaces`` repositories.
+    Implementations MUST NOT commit or roll back the caller-owned session.
+    """
+
+    async def provision_personal_workspace(
+        self,
+        session: Any,
+        *,
+        user_id: UUID,
+        locale: str,
+        now: datetime,
+    ) -> None:
+        """Create the personal workspace and owner membership using ``session``."""
         ...

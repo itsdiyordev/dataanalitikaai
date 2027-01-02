@@ -51,6 +51,8 @@ from autonomous_data_analyst.modules.identity.tokens import (
     generate_opaque_token,
     hash_token_sha256,
 )
+from autonomous_data_analyst.modules.workspaces.repository import WorkspaceRepository
+from autonomous_data_analyst.modules.workspaces.service import WorkspaceProvisioningService
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 TEST_REDIS_URL = os.getenv("TEST_REDIS_URL")
@@ -102,10 +104,10 @@ def _run_alembic_auth_cycle(url: str) -> str:
         cfg = Config(str(API_ROOT / "alembic.ini"))
         command.upgrade(cfg, "head")
         # Verify reversible downgrade to 0002 preserves users/refresh_tokens/outbox_events,
-        # then re-upgrade to 0003 (head).
+        # then re-upgrade to 0004 (head).
         command.downgrade(cfg, "0002_create_identity_auth_tables")
         command.upgrade(cfg, "head")
-        return "0003_add_refresh_token_families"
+        return "0004_workspaces_and_memberships"
     finally:
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -124,6 +126,8 @@ def migrated_auth_db() -> str:
 async def _clean_auth_state(mgr: DatabaseManager) -> None:
     assert TEST_REDIS_URL is not None
     async with mgr.engine.begin() as conn:
+        await conn.execute(text("DELETE FROM public.workspace_memberships"))
+        await conn.execute(text("DELETE FROM public.workspaces"))
         await conn.execute(text("DELETE FROM public.refresh_tokens"))
         await conn.execute(text("DELETE FROM public.refresh_token_families"))
         await conn.execute(text("DELETE FROM public.users"))
@@ -172,7 +176,7 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                 rev = await conn.run_sync(
                     lambda sync_conn: MigrationContext.configure(sync_conn).get_current_revision()
                 )
-                assert rev == "0003_add_refresh_token_families"
+                assert rev == "0004_workspaces_and_memberships"
                 tables = set(
                     (
                         await conn.execute(
@@ -187,6 +191,8 @@ def test_migration_revision_constraints_and_outbox_preserved(migrated_auth_db: s
                     "users",
                     "refresh_token_families",
                     "refresh_tokens",
+                    "workspaces",
+                    "workspace_memberships",
                 }.issubset(tables)
 
             # PostgreSQL CHECK constraints enforced directly at DB level
@@ -541,6 +547,7 @@ def test_concurrent_refresh_atomic_and_revokes_on_race(migrated_auth_db: str) ->
                 rate_limiter=RedisRateLimiter(
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(
@@ -829,6 +836,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 password_hasher=hasher,
                 token_service=jwt_svc,
                 rate_limiter=rl,
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc_setup.register(
@@ -889,6 +897,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 password_hasher=hasher,
                 token_service=jwt_svc,
                 rate_limiter=rl,
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             svc_b = AuthService(
                 settings=settings,
@@ -897,6 +906,7 @@ def test_scenario_a_old_replay_vs_active_descendant_refresh(migrated_auth_db: st
                 password_hasher=hasher,
                 token_service=jwt_svc,
                 rate_limiter=rl,
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
 
             async def run_tx_a_replay_rt1() -> str:
@@ -968,6 +978,7 @@ def test_scenario_b_descendant_commits_before_replay_revokes_all(migrated_auth_d
                 rate_limiter=RedisRateLimiter(
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(
@@ -1044,6 +1055,7 @@ def test_scenario_c_logout_vs_concurrent_descendant_refresh(migrated_auth_db: st
                 password_hasher=hasher,
                 token_service=jwt_svc,
                 rate_limiter=rl,
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             svc_rf = AuthService(
                 settings=settings,
@@ -1052,6 +1064,7 @@ def test_scenario_c_logout_vs_concurrent_descendant_refresh(migrated_auth_db: st
                 password_hasher=hasher,
                 token_service=jwt_svc,
                 rate_limiter=rl,
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc_lo.register(
@@ -1146,6 +1159,7 @@ def test_scenario_d_mixed_family_stress_invariants(migrated_auth_db: str) -> Non
                 rate_limiter=RedisRateLimiter(
                     None, hmac_key=TEST_HMAC_KEY.encode("utf-8"), fail_closed=False
                 ),
+                workspace_provisioner=WorkspaceProvisioningService(WorkspaceRepository()),
             )
             async with session_scope(mgr.session_factory) as s:
                 await svc.register(

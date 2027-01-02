@@ -30,6 +30,7 @@ from autonomous_data_analyst.modules.identity.ports import (
     AccessTokenService,
     AuthenticatedUser,
     PasswordHasher,
+    PersonalWorkspaceProvisioner,
     RateLimiter,
 )
 from autonomous_data_analyst.modules.identity.repository import (
@@ -69,6 +70,7 @@ class AuthService:
         password_hasher: PasswordHasher,
         token_service: AccessTokenService,
         rate_limiter: RateLimiter,
+        workspace_provisioner: PersonalWorkspaceProvisioner,
     ) -> None:
         self._settings = settings
         self._users = user_repo
@@ -76,6 +78,7 @@ class AuthService:
         self._hasher = password_hasher
         self._tokens = token_service
         self._rate_limiter = rate_limiter
+        self._workspace_provisioner = workspace_provisioner
 
     async def _enforce_rate_limit(self, *, bucket: str, identifier: str, limit: int) -> None:
         allowed = await self._rate_limiter.check_and_increment(
@@ -118,12 +121,27 @@ class AuthService:
                 locale=locale,
                 now=now,
             )
+            # Atomic FR-086 provisioning: User + Personal Workspace + Owner Membership
+            # commit together in a single PostgreSQL transaction.
+            await self._workspace_provisioner.provision_personal_workspace(
+                session,
+                user_id=user.id,
+                locale=locale,
+                now=now,
+            )
             await session.commit()
         except EmailAlreadyExistsError:
             await session.rollback()
             logger.info(
                 "Registration rejected due to existing email",
                 extra={"event": "auth_register_duplicate"},
+            )
+            raise
+        except Exception:
+            await session.rollback()
+            logger.error(
+                "Registration rolled back due to provisioning failure",
+                extra={"event": "auth_register_rolled_back"},
             )
             raise
 
