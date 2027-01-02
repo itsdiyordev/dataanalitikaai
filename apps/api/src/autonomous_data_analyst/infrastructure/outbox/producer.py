@@ -78,7 +78,9 @@ class OutboxProducer:
             "correlation_id": event.correlation_id,
             "idempotency_key": event.idempotency_key,
             "created_at": event.created_at,
-            "next_attempt_at": event.created_at,
+            "next_attempt_at": (
+                event.available_at if event.available_at is not None else event.created_at
+            ),
             "attempt_count": 0,
         }
 

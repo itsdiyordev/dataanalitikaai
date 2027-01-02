@@ -14,6 +14,15 @@ from outbox_dispatcher.settings import DispatcherSettings
 
 logger = logging.getLogger("outbox_dispatcher.runner")
 
+_PERMANENT_OUTBOX_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "UNSUPPORTED_EVENT_TYPE",
+        "PUBLISH_VALIDATION_ERROR",
+        "PUBLISH_SERIALIZATION_ERROR",
+        "SERIALIZATION_ERROR",
+    }
+)
+
 
 class OutboxDispatcherRunner:
     """Coordinates claim → heartbeat → Redis publish → mark_published / release_for_retry."""
@@ -149,15 +158,28 @@ class OutboxDispatcherRunner:
                 return True
 
             error_code = outcome.error_code or "UNKNOWN_DISPATCH_ERROR"
+            should_dead_letter = (
+                error_code in _PERMANENT_OUTBOX_ERROR_CODES
+                or event.attempt_count >= event.max_attempts
+            )
             try:
-                await self._repository.release_for_retry(
-                    event_id=event.id,
-                    lease_token=event.lease_owner,
-                    attempt_count=event.attempt_count,
-                    error_code=error_code,
-                    event_type=event.event_type,
-                    correlation_id=event.correlation_id,
-                )
+                if should_dead_letter:
+                    await self._repository.mark_dead_letter(
+                        event_id=event.id,
+                        lease_token=event.lease_owner,
+                        error_code=error_code,
+                        event_type=event.event_type,
+                        correlation_id=event.correlation_id,
+                    )
+                else:
+                    await self._repository.release_for_retry(
+                        event_id=event.id,
+                        lease_token=event.lease_owner,
+                        attempt_count=event.attempt_count,
+                        error_code=error_code,
+                        event_type=event.event_type,
+                        correlation_id=event.correlation_id,
+                    )
             except LostLeaseError:
                 return False
             except DispatcherError:

@@ -260,7 +260,7 @@ def test_upload_lifecycle_validation_idempotency_and_isolation(
                     rev = await conn.run_sync(
                         lambda sc: MigrationContext.configure(sc).get_current_revision()
                     )
-                    assert rev == "0010_upload_recovery_attempts"
+                    assert rev == "0011_dataset_ingestion_pipeline"
 
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(

@@ -7,15 +7,15 @@
 | **Документ** | `docs/47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md` |
 | **Задача** | `TASK 2.4.0 — Final Architecture Remediation` |
 | **Тип задачи** | **DESIGN-ONLY** (код, миграции, зависимости, lockfile, Docker и CI НЕ изменялись) |
-| **Статус** | `REMEDIATED DESIGN — AWAITING INDEPENDENT REVIEW & PROJECT OWNER APPROVAL` |
-| **Базовый коммит (`main`)** | `b6e1c47090a5e5ab2d205956a4a3ac8b317acc61` |
+| **Статус** | **`APPROVED & IMPLEMENTED` (TASK 2.4)** |
+| **Базовый коммит (`main`)** | `dc8e4c0335ab1d77de5d7b86d30dbb2485760094` |
 | **Текущая голова миграций** | `0010_upload_recovery_attempts` |
 | **Связанные документы** | [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md), [49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md), [50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md](./50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md) |
 | **Связанные ADR / требования** | `ADR-003` (`OD-003`), `ADR-005` (`OD-007`), `ADR-008`, `FR-011`–`FR-014`, `FR-083`, `FR-092`, `SEC-019` |
 | **Открытые решения (не тронуты)** | `OD-006` (`OPEN`), `OD-008` (`OPEN` — XLSX), `OD-014` (`OPEN` — PostgreSQL RLS) |
 
-> [!IMPORTANT]
-> Этот документ — строго **DESIGN-ONLY**. Все шесть решений **`ING-DEC-01`–`ING-DEC-06`** остаются в статусе **`PROPOSED`** до явного утверждения Project Owner. Реализация `TASK 2.4` консолидирована в [50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md](./50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md) и ещё **не начата**.
+> [!NOTE]
+> Все шесть решений **`ING-DEC-01`–`ING-DEC-06`** явно утверждены Project Owner (**`APPROVED`**, 2027-01-02) и реализованы в рамках **`TASK 2.4`**. Открытые решения `OD-006`, `OD-008` и `OD-014` остаются **`OPEN`**.
 
 ---
 
@@ -92,18 +92,18 @@ flowchart TD
 
 ---
 
-## 4. Реестр решений `ING-DEC-01` – `ING-DEC-06` (все `PROPOSED`)
+## 4. Реестр решений `ING-DEC-01` – `ING-DEC-06` (**`APPROVED`**)
 
-> Все решения остаются **`PROPOSED`** и требуют явного утверждения Project Owner до запуска реализации `TASK 2.4`.
+> Все решения явно утверждены Project Owner в `TASK 2.4` (см. также [15_OWNER_DECISIONS_AND_SIGNOFF.md](./15_OWNER_DECISIONS_AND_SIGNOFF.md) §7).
 
-| ID | Рекомендованное решение | Статус | Ключевые инварианты и влияние |
+| ID | Утверждённое решение | Статус | Ключевые инварианты и влияние |
 |---|---|---|---|
-| **ING-DEC-01** | Новый нетерминальный статус **`processed`** (`uploaded → validating → converting → processed`; будущая `TASK 2.5`: `processed → profiling → ready`) | `PROPOSED` | `profile_json`/`quality_report_json`/`quality_score` строго `NULL`. Затрагивает `ck_dataset_versions_status_allowlist`, `enums.py`, `repository.py:331`, `service.py:293`. `set_current_version()` сохраняет требование `READY`. Предлагаемые изменения `FR-014`/`AC-FR-014` зафиксированы в разделе 5. |
-| **ING-DEC-02** | **Option A:** Scoped Internal Ingestion API (`/internal/v1/ingestion/*`) | `PROPOSED` | 0 PG creds, 0 SQLAlchemy, 0 FS mount, 0 `JWT_SIGNING_KEY`, 0 `INGESTION_CAPABILITY_*` в `taskiq_worker`. |
-| **ING-DEC-03** | **Zero-copy** для загруженного `.parquet` (`parquet_storage_key = raw_storage_key`) | `PROPOSED` | Raw `sha256`/`file_size_bytes` неизменны; ref-check по `raw_storage_key`, `parquet_storage_key` и `dataset_ingestion_artifacts` перед `delete_object()`. При `failed` raw сохраняется. |
-| **ING-DEC-04** | Аддитивные `max_attempts` и `dead_lettered_at` в `outbox_events` | `PROPOSED` | Обновить `01_create_outbox_dispatcher_role.sql`: добавить `dead_lettered_at` в `GRANT UPDATE`, **запретить** `UPDATE` на `max_attempts`. Частичные индексы с `AND dead_lettered_at IS NULL`. Потолок `ingestion_generation_count` в `dataset_versions`. |
-| **ING-DEC-05** | Разделённые **HMAC-SHA256** домены: service auth (`INGESTION_HMAC_*`) + capability tokens (`INGESTION_CAPABILITY_*`, API-only) + **fail-closed** Redis replay protection | `PROPOSED` | Строгая сетевая изоляция `/internal/v1/ingestion/*` обязательна; подробная спецификация — в [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md) (раздел 4). |
-| **ING-DEC-06** | `INGESTION_MAX_ATTEMPTS=3`, `INGESTION_MAX_TOTAL_GENERATIONS=10`, `INGESTION_PROCESSING_TIMEOUT_SECONDS=180`, `INGESTION_LEASE_TTL_SECONDS=60`, `INGESTION_HEARTBEAT_INTERVAL_SECONDS=15`, `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` | `PROPOSED` | Математически проверено: `15 <= 60/4`, `60 > 15 + 10`, `180 + 15 + 10 = 205 < 300` (запас `95s`), `12` продлений за задачу. |
+| **ING-DEC-01** | Новый нетерминальный статус **`processed`** (`uploaded → validating → converting → processed`; будущая `TASK 2.5`: `processed → profiling → ready`) | **`APPROVED`** | `profile_json`/`quality_report_json`/`quality_score` строго `NULL`. Затрагивает `ck_dataset_versions_status_allowlist`, `enums.py`, `repository.py:331`, `service.py:293`. `set_current_version()` сохраняет требование `READY`. Синхронизированы `FR-014`/`AC-FR-014`. |
+| **ING-DEC-02** | **Option A:** Scoped Internal Ingestion API (`/internal/v1/ingestion/*`) | **`APPROVED`** | 0 PG creds, 0 SQLAlchemy, 0 FS mount, 0 `JWT_SIGNING_KEY`, 0 `INGESTION_CAPABILITY_*` в `taskiq_worker`. |
+| **ING-DEC-03** | **Zero-copy** для загруженного `.parquet` (`parquet_storage_key = raw_storage_key`) | **`APPROVED`** | Raw `sha256`/`file_size_bytes` неизменны; ref-check по `raw_storage_key`, `parquet_storage_key` и `dataset_ingestion_artifacts` перед `delete_object()`. При `failed` raw сохраняется. |
+| **ING-DEC-04** | Аддитивные `max_attempts` и `dead_lettered_at` в `outbox_events` | **`APPROVED`** | Обновлён `01_create_outbox_dispatcher_role.sql`: добавлен `dead_lettered_at` в `GRANT UPDATE`, **запрещён** `UPDATE` на `max_attempts`. Частичные индексы с `AND dead_lettered_at IS NULL`. Потолок `ingestion_generation_count` в `dataset_versions`. |
+| **ING-DEC-05** | Разделённые **HMAC-SHA256** домены: service auth (`INGESTION_HMAC_*`) + capability tokens (`INGESTION_CAPABILITY_*`, API-only) + **fail-closed** Redis replay protection | **`APPROVED`** | Строгая сетевая изоляция `/internal/v1/ingestion/*` обязательна; подробная спецификация — в [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md) (раздел 4). |
+| **ING-DEC-06** | `INGESTION_MAX_ATTEMPTS=3`, `INGESTION_MAX_TOTAL_GENERATIONS=10`, `INGESTION_PROCESSING_TIMEOUT_SECONDS=180`, `INGESTION_LEASE_TTL_SECONDS=60`, `INGESTION_HEARTBEAT_INTERVAL_SECONDS=15`, `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` | **`APPROVED`** | Математически проверено: `15 <= 60/4`, `60 > 15 + 10`, `180 + 15 + 10 = 205 < 300` (запас `95s`), `12` продлений за задачу. |
 
 ### Владение унифицированной конфигурацией (канонические имена)
 

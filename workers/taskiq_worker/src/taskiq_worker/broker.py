@@ -287,7 +287,14 @@ broker = create_broker(_settings)
 
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)
 async def _on_worker_startup(state: TaskiqState) -> None:
-    """Record worker readiness without logging Redis URLs or credentials."""
+    """Record worker readiness and clean abandoned temp files without logging secrets."""
+    if _settings.ingestion_enabled:
+        from taskiq_worker.ingestion.temp_store import WorkerTempStore
+
+        WorkerTempStore(
+            base_dir=_settings.ingestion_temp_dir,
+            max_total_bytes=_settings.ingestion_max_temp_bytes,
+        ).cleanup_abandoned()
     logging.getLogger("taskiq_worker.lifecycle").info(
         "Taskiq worker started",
         extra={

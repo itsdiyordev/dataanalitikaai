@@ -9,10 +9,11 @@
 --   - SELECT on `public.outbox_events`
 --   - UPDATE ONLY on delivery metadata columns:
 --       attempt_count, next_attempt_at, published_at, lease_owner,
---       lease_expires_at, last_error_code, last_error_at
+--       lease_expires_at, last_error_code, last_error_at, dead_lettered_at
 --
 -- Explicitly NOT granted:
 --   - INSERT, DELETE, TRUNCATE, table ownership
+--   - UPDATE on `max_attempts` (dispatcher must not raise its own retry limit)
 --   - UPDATE on `id`, `event_type`, `schema_version`, `aggregate_type`,
 --     `aggregate_id`, `payload`, `correlation_id`, `idempotency_key`,
 --     or `created_at`
@@ -41,5 +42,6 @@ GRANT UPDATE (
     lease_owner,
     lease_expires_at,
     last_error_code,
-    last_error_at
+    last_error_at,
+    dead_lettered_at
 ) ON TABLE public.outbox_events TO ada_outbox_dispatcher;

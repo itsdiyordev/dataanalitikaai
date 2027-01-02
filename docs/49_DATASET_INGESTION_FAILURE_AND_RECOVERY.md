@@ -6,9 +6,9 @@
 |---|---|
 | **Документ** | `docs/49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md` |
 | **Задача** | `TASK 2.4.0 — Final Architecture Remediation` |
-| **Тип задачи** | **DESIGN-ONLY** (код, миграции и конфиги НЕ изменялись) |
-| **Статус** | `REMEDIATED DESIGN — AWAITING INDEPENDENT REVIEW & PROJECT OWNER APPROVAL` |
-| **Базовый коммит (`main`)** | `b6e1c47090a5e5ab2d205956a4a3ac8b317acc61` |
+| **Тип задачи** | Нормативная спецификация, реализованная в `TASK 2.4` |
+| **Статус** | `APPROVED & IMPLEMENTED` (`ING-DEC-01`–`ING-DEC-06` утверждены; см. `docs/15` §7 и `docs/51`) |
+| **Базовый коммит (`main`)** | `dc8e4c0335ab1d77de5d7b86d30dbb2485760094` |
 
 ---
 

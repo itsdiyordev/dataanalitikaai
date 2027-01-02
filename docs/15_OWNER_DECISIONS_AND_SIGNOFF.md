@@ -78,3 +78,18 @@
   2. Подтверждена целостность `v1.0.0-baseline` автоматической проверкой (ID, ссылки, трассируемость, отсутствие противоречий).
   3. В Phase 1 включается **DuckDB Security Feasibility Spike** (см. `ADR-007`, `SEC-028`) и проектирование **transactional outbox** (`ADR-003`) до перехода к Phase 2/M1.
   4. **Phase 1 не начата** и запускается только отдельной задачей.
+
+---
+
+## 7. Утверждённые архитектурные решения Phase 2 — Dataset Ingestion (`TASK 2.4`, 2027-01-02)
+
+> **Источник утверждения:** явное утверждение Project Owner в диалоге `TASK 2.4 — MASTER IMPLEMENTATION` на базе baseline `dc8e4c0335ab1d77de5d7b86d30dbb2485760094`. Открытые решения `OD-006`, `OD-008` и `OD-014` остаются **`OPEN`** и настоящим разделом **не** изменяются.
+
+| ID | Статус | Краткая формулировка утверждённого решения |
+|---|---|---|
+| **ING-DEC-01** | **APPROVED** | Промежуточный нетерминальный статус **`processed`** (`uploaded → validating → converting → processed`; будущая `TASK 2.5`: `processed → profiling → ready`), без фиктивного `profile_json`/`quality_report_json`/`quality_score`. |
+| **ING-DEC-02** | **APPROVED** | Option A — scoped Internal Ingestion API (`/internal/v1/ingestion/*`) внутри `apps/api`; полная изоляция `workers/taskiq_worker` от PG, `StorageBackend` и signing-ключей capability. |
+| **ING-DEC-03** | **APPROVED** | Zero-copy для загруженного `.parquet` (`parquet_storage_key = raw_storage_key`), сохранение исходных `sha256`/`file_size_bytes`, обязательный ref-check перед любым `delete_object()`. |
+| **ING-DEC-04** | **APPROVED** | Аддитивные `max_attempts` и `dead_lettered_at` в `public.outbox_events`; `ada_outbox_dispatcher` получает `UPDATE` только на `dead_lettered_at` (не на `max_attempts`); потолок `ingestion_generation_count`. |
+| **ING-DEC-05** | **APPROVED** | Три разделённых криптографических домена (`JWT_SIGNING_KEY`, `INGESTION_HMAC_*`, API-only `INGESTION_CAPABILITY_*`), capability tokens и **fail-closed** Redis replay protection (`SET NX EX 90`) плюс сетевая изоляция. |
+| **ING-DEC-06** | **APPROVED** | Стартовые лимиты: `max_attempts=3`, `max_total_generations=10`, `processing_timeout=180s`, `lease_ttl=60s`, `heartbeat=15s`, `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000`. |

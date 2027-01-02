@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from outbox_dispatcher.errors import DispatcherPersistenceError, LostLeaseError
 from outbox_dispatcher.models import (
     ClaimedOutboxEvent,
+    DeadLetterResult,
     PublishCompletionResult,
     RetryReleaseResult,
 )
@@ -50,6 +51,7 @@ _CLAIM_BATCH_SQL = text(
         SELECT id
         FROM public.outbox_events
         WHERE published_at IS NULL
+          AND dead_lettered_at IS NULL
           AND next_attempt_at <= clock_timestamp()
           AND (
               lease_expires_at IS NULL
@@ -77,6 +79,7 @@ _CLAIM_BATCH_SQL = text(
         events.idempotency_key,
         events.created_at,
         events.attempt_count,
+        events.max_attempts,
         events.lease_owner,
         events.lease_expires_at
     """
@@ -92,6 +95,7 @@ _MARK_PUBLISHED_SQL = text(
     WHERE id = :event_id
       AND lease_owner = :lease_token
       AND published_at IS NULL
+      AND dead_lettered_at IS NULL
     RETURNING id, published_at
     """
 )
@@ -104,6 +108,7 @@ _RENEW_LEASE_SQL = text(
     WHERE id = ANY(:event_ids)
       AND lease_owner = :lease_token
       AND published_at IS NULL
+      AND dead_lettered_at IS NULL
       AND lease_expires_at > clock_timestamp()
     """
 )
@@ -120,10 +125,33 @@ _RELEASE_FOR_RETRY_SQL = text(
     WHERE id = :event_id
       AND lease_owner = :lease_token
       AND published_at IS NULL
+      AND dead_lettered_at IS NULL
     RETURNING
         id,
         attempt_count,
         next_attempt_at,
+        last_error_code,
+        last_error_at
+    """
+)
+
+_MARK_DEAD_LETTER_SQL = text(
+    """
+    UPDATE public.outbox_events
+    SET
+        lease_owner = NULL,
+        lease_expires_at = NULL,
+        dead_lettered_at = clock_timestamp(),
+        last_error_code = :error_code,
+        last_error_at = clock_timestamp()
+    WHERE id = :event_id
+      AND lease_owner = :lease_token
+      AND published_at IS NULL
+      AND dead_lettered_at IS NULL
+    RETURNING
+        id,
+        attempt_count,
+        dead_lettered_at,
         last_error_code,
         last_error_at
     """
@@ -198,6 +226,7 @@ class OutboxClaimRepository:
                 idempotency_key=row["idempotency_key"],
                 created_at=row["created_at"],
                 attempt_count=row["attempt_count"],
+                max_attempts=row["max_attempts"],
                 lease_owner=row["lease_owner"],
                 lease_expires_at=row["lease_expires_at"],
             )
@@ -412,6 +441,75 @@ class OutboxClaimRepository:
             event_id=row["id"],
             attempt_count=row["attempt_count"],
             next_attempt_at=row["next_attempt_at"],
+            last_error_code=row["last_error_code"],
+            last_error_at=row["last_error_at"],
+        )
+
+    async def mark_dead_letter(
+        self,
+        *,
+        event_id: UUID,
+        lease_token: str,
+        error_code: str,
+        event_type: str | None = None,
+        correlation_id: str | None = None,
+    ) -> DeadLetterResult:
+        """Move a permanently failed or retry-exhausted event to dead-letter state."""
+        sanitized_code = validate_error_code(error_code)
+        if not lease_token:
+            raise ValueError("lease_token must not be empty.")
+
+        try:
+            async with self._session_factory() as session, session.begin():
+                result = await session.execute(
+                    _MARK_DEAD_LETTER_SQL,
+                    {
+                        "event_id": event_id,
+                        "lease_token": lease_token,
+                        "error_code": sanitized_code,
+                    },
+                )
+                row = result.mappings().one_or_none()
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "Outbox mark_dead_letter failed",
+                extra={
+                    "event": "outbox_dead_letter_failed",
+                    "outbox_event_id": str(event_id),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise DispatcherPersistenceError() from exc
+
+        if row is None:
+            logger.warning(
+                "Stale lease token attempted mark_dead_letter",
+                extra={
+                    "event": "outbox_event_lease_lost",
+                    "outbox_event_id": str(event_id),
+                    "event_type": event_type,
+                    "correlation_id": correlation_id,
+                    "lease_token": _redact_lease_token(lease_token),
+                },
+            )
+            raise LostLeaseError()
+
+        logger.warning(
+            "Outbox event dead-lettered",
+            extra={
+                "event": "outbox_event_dead_lettered",
+                "outbox_event_id": str(row["id"]),
+                "event_type": event_type,
+                "correlation_id": correlation_id,
+                "attempt_count": row["attempt_count"],
+                "error_code": row["last_error_code"],
+                "lease_token": _redact_lease_token(lease_token),
+            },
+        )
+        return DeadLetterResult(
+            event_id=row["id"],
+            attempt_count=row["attempt_count"],
+            dead_lettered_at=row["dead_lettered_at"],
             last_error_code=row["last_error_code"],
             last_error_at=row["last_error_at"],
         )

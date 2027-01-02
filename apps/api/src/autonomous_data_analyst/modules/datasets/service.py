@@ -305,6 +305,53 @@ class DatasetRegistryService:
             raise InvalidVersionStateTransitionError()
 
         meta = updates or DatasetVersionProcessingUpdateInput()
+        if target_status is DatasetVersionStatus.PROCESSED:
+            effective_key = (
+                meta.parquet_storage_key
+                if meta.parquet_storage_key is not None
+                else version.parquet_storage_key
+            )
+            effective_pq_sha = (
+                meta.parquet_sha256 if meta.parquet_sha256 is not None else version.parquet_sha256
+            )
+            effective_pq_size = (
+                meta.parquet_file_size_bytes
+                if meta.parquet_file_size_bytes is not None
+                else version.parquet_file_size_bytes
+            )
+            effective_rows = meta.row_count if meta.row_count is not None else version.row_count
+            effective_cols = meta.col_count if meta.col_count is not None else version.col_count
+            effective_schema = (
+                meta.table_schema if meta.table_schema is not None else version.schema_json
+            )
+            effective_parser = (
+                meta.parser_name if meta.parser_name is not None else version.parser_name
+            )
+            effective_parser_ver = (
+                meta.parser_version if meta.parser_version is not None else version.parser_version
+            )
+            effective_contract_ver = (
+                meta.schema_contract_version
+                if meta.schema_contract_version is not None
+                else version.schema_contract_version
+            )
+            if (
+                not effective_key
+                or not effective_pq_sha
+                or effective_pq_size is None
+                or effective_rows is None
+                or effective_cols is None
+                or effective_schema is None
+                or not effective_parser
+                or not effective_parser_ver
+                or effective_contract_ver is None
+            ):
+                raise DatasetValidationError(
+                    "parquet_storage_key, parquet_sha256, parquet_file_size_bytes, "
+                    "row_count, col_count, schema_json, parser_name, parser_version, "
+                    "and schema_contract_version are required before marking version processed."
+                )
+
         if target_status is DatasetVersionStatus.READY:
             effective_key = (
                 meta.parquet_storage_key
@@ -342,6 +389,11 @@ class DatasetRegistryService:
             parquet_storage_key=meta.parquet_storage_key,
             file_size_bytes=meta.file_size_bytes,
             sha256=meta.sha256,
+            parquet_file_size_bytes=meta.parquet_file_size_bytes,
+            parquet_sha256=meta.parquet_sha256,
+            parser_name=meta.parser_name,
+            parser_version=meta.parser_version,
+            schema_contract_version=meta.schema_contract_version,
             row_count=meta.row_count,
             col_count=meta.col_count,
             schema_json=meta.table_schema,

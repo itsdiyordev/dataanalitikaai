@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autonomous-data-analyst.local/contracts/dataset_ingestion_requested.v1.json",
+  "title": "dataset.ingestion.requested payload v1.0",
+  "description": "Lightweight metadata-only payload for asynchronous CSV/Parquet ingestion (TASK 2.4). Never contains file bytes, raw rows, storage keys, FS paths, secrets, or tokens.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "workspace_id",
+    "dataset_id",
+    "dataset_version_id",
+    "file_format",
+    "raw_sha256",
+    "raw_file_size_bytes",
+    "generation",
+    "attempt_reason"
+  ],
+  "properties": {
+    "workspace_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "dataset_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "dataset_version_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "file_format": {
+      "type": "string",
+      "enum": ["csv", "parquet"]
+    },
+    "raw_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "raw_file_size_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "attempt_reason": {
+      "type": "string",
+      "enum": [
+        "initial_upload",
+        "transient_retry",
+        "recovery_requeue",
+        "operator_retry"
+      ]
+    },
+    "processing_options_version": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1
+    }
+  }
+}

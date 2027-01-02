@@ -62,6 +62,25 @@ jobs:
           example_path = Path("packages/contracts/examples/outbox_transport_envelope.v1.example.json")
           json.loads(schema_path.read_text(encoding="utf-8"))
           json.loads(example_path.read_text(encoding="utf-8"))
+          ing_schema = json.loads(
+              Path("packages/contracts/schemas/dataset_ingestion_requested.v1.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          ing_example = json.loads(
+              Path("packages/contracts/examples/dataset_ingestion_requested.v1.example.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          ing_invalid = json.loads(
+              Path(
+                  "packages/contracts/examples/dataset_ingestion_requested.v1.invalid.example.json"
+              ).read_text(encoding="utf-8")
+          )
+          assert ing_schema["additionalProperties"] is False
+          assert set(ing_schema["required"]).issubset(ing_example.keys())
+          assert "raw_storage_key" not in ing_schema["properties"]
+          assert ing_invalid["file_format"] == "xlsx"
           print("Contracts JSON syntax check: OK")
 
           aw_toml = tomllib.loads(
@@ -174,6 +193,13 @@ jobs:
           set -euo pipefail
           uv lock --check
           uv sync --frozen --all-groups
+
+      - name: Sync isolated Taskiq Worker runtime for real cross-process ingestion E2E
+        working-directory: workers/taskiq_worker
+        run: |
+          set -euo pipefail
+          uv lock --check
+          uv sync --frozen --no-dev
 
       - name: Run Ruff lint, format check, and mypy strict
         working-directory: apps/api
@@ -308,6 +334,57 @@ jobs:
           set -euo pipefail
           uv lock --check
           uv sync --frozen --all-groups
+
+      - name: Verify Taskiq Worker isolation boundary (no PG, SQLAlchemy, FastAPI, JWT)
+        working-directory: workers/taskiq_worker
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast
+          import tomllib
+          from pathlib import Path
+
+          toml = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          deps = [d.lower() for d in toml.get("project", {}).get("dependencies", [])]
+          forbidden_deps = (
+              "psycopg",
+              "sqlalchemy",
+              "alembic",
+              "fastapi",
+              "starlette",
+              "jwt",
+              "argon2",
+              "duckdb",
+              "openai",
+              "anthropic",
+              "autonomous-data-analyst-api",
+          )
+          for dep in deps:
+              assert not any(f in dep for f in forbidden_deps), f"Forbidden worker dep: {dep!r}"
+
+          forbidden_roots = {
+              "autonomous_data_analyst",
+              "fastapi",
+              "sqlalchemy",
+              "psycopg",
+              "jwt",
+              "argon2",
+              "duckdb",
+              "openai",
+              "anthropic",
+          }
+          for path in sorted(Path("src").rglob("*.py")):
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split(".")[0]
+                          assert root not in forbidden_roots, f"{path}: forbidden import {alias.name}"
+                  elif isinstance(node, ast.ImportFrom) and node.module:
+                      root = node.module.split(".")[0]
+                      assert root not in forbidden_roots, f"{path}: forbidden import {node.module}"
+          print("Taskiq Worker isolation boundary check: OK")
+          PY
 
       - name: Run Ruff lint, format check, and mypy strict
         working-directory: workers/taskiq_worker

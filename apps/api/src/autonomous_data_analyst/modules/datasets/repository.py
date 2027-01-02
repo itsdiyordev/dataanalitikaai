@@ -322,11 +322,18 @@ class DatasetRepository:
         profile_json: dict[str, Any] | None,
         quality_report_json: dict[str, Any] | None,
         quality_score: Decimal | None,
+        parquet_file_size_bytes: int | None = None,
+        parquet_sha256: str | None = None,
+        parser_name: str | None = None,
+        parser_version: str | None = None,
+        schema_contract_version: int | None = None,
     ) -> DatasetVersion:
         """Update only lifecycle and derived processing metadata on a non-terminal version.
 
         Enforces the immutable-version invariant even if called directly:
-        ``READY`` and ``FAILED`` versions are terminal and cannot be modified.
+        - ``READY`` and ``FAILED`` versions are terminal and cannot be modified.
+        - Once ``PROCESSED`` is reached, normalized Parquet metadata, row/col counts,
+          and schema metadata cannot be overwritten.
         """
         current_status = DatasetVersionStatus(version.status)
         if current_status in (DatasetVersionStatus.READY, DatasetVersionStatus.FAILED):
@@ -337,20 +344,35 @@ class DatasetRepository:
         if target_status not in ALLOWED_VERSION_TRANSITIONS[current_status]:
             raise InvalidVersionStateTransitionError()
 
+        immutable_after_processed = current_status in (
+            DatasetVersionStatus.PROCESSED,
+            DatasetVersionStatus.PROFILING,
+        )
         version.status = status
         version.error_code = error_code
-        if parquet_storage_key is not None:
-            version.parquet_storage_key = parquet_storage_key
-        if file_size_bytes is not None:
-            version.file_size_bytes = file_size_bytes
-        if sha256 is not None:
-            version.sha256 = sha256
-        if row_count is not None:
-            version.row_count = row_count
-        if col_count is not None:
-            version.col_count = col_count
-        if schema_json is not None:
-            version.schema_json = schema_json
+        if not immutable_after_processed:
+            if parquet_storage_key is not None:
+                version.parquet_storage_key = parquet_storage_key
+            if file_size_bytes is not None:
+                version.file_size_bytes = file_size_bytes
+            if sha256 is not None:
+                version.sha256 = sha256
+            if parquet_file_size_bytes is not None:
+                version.parquet_file_size_bytes = parquet_file_size_bytes
+            if parquet_sha256 is not None:
+                version.parquet_sha256 = parquet_sha256
+            if parser_name is not None:
+                version.parser_name = parser_name
+            if parser_version is not None:
+                version.parser_version = parser_version
+            if schema_contract_version is not None:
+                version.schema_contract_version = schema_contract_version
+            if row_count is not None:
+                version.row_count = row_count
+            if col_count is not None:
+                version.col_count = col_count
+            if schema_json is not None:
+                version.schema_json = schema_json
         if profile_json is not None:
             version.profile_json = profile_json
         if quality_report_json is not None:

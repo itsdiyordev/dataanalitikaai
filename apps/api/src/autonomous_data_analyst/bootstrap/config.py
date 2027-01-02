@@ -362,6 +362,90 @@ class Settings(BaseSettings):
         le=64,
     )
 
+    # Asynchronous Dataset Ingestion Pipeline configuration (TASK 2.4, ING-DEC-01..06)
+    ingestion_dispatch_enabled: bool = Field(
+        default=True,
+        alias="INGESTION_DISPATCH_ENABLED",
+    )
+    ingestion_internal_enabled: bool = Field(
+        default=False,
+        alias="INGESTION_INTERNAL_ENABLED",
+    )
+    ingestion_hmac_active_key_id: str | None = Field(
+        default=None,
+        alias="INGESTION_HMAC_ACTIVE_KEY_ID",
+    )
+    ingestion_hmac_keyring_json: SecretStr | None = Field(
+        default=None,
+        alias="INGESTION_HMAC_KEYRING_JSON",
+    )
+    ingestion_capability_active_key_id: str | None = Field(
+        default=None,
+        alias="INGESTION_CAPABILITY_ACTIVE_KEY_ID",
+    )
+    ingestion_capability_keyring_json: SecretStr | None = Field(
+        default=None,
+        alias="INGESTION_CAPABILITY_KEYRING_JSON",
+    )
+    ingestion_max_attempts: int = Field(
+        default=3,
+        alias="INGESTION_MAX_ATTEMPTS",
+        ge=1,
+        le=20,
+    )
+    ingestion_max_total_generations: int = Field(
+        default=10,
+        alias="INGESTION_MAX_TOTAL_GENERATIONS",
+        ge=1,
+        le=100,
+    )
+    ingestion_lease_ttl_seconds: int = Field(
+        default=60,
+        alias="INGESTION_LEASE_TTL_SECONDS",
+        ge=15,
+        le=600,
+    )
+    ingestion_backoff_base_seconds: float = Field(
+        default=15.0,
+        alias="INGESTION_BACKOFF_BASE_SECONDS",
+        gt=0,
+        le=3600.0,
+    )
+    ingestion_backoff_max_seconds: float = Field(
+        default=240.0,
+        alias="INGESTION_BACKOFF_MAX_SECONDS",
+        gt=0,
+        le=86_400.0,
+    )
+    ingestion_backoff_jitter_ratio: float = Field(
+        default=0.20,
+        alias="INGESTION_BACKOFF_JITTER_RATIO",
+        ge=0.0,
+        le=0.50,
+    )
+    ingestion_max_parquet_output_bytes: int = Field(
+        default=536_870_912,  # 512 MiB (matches tabular_processing limit)
+        alias="INGESTION_MAX_PARQUET_OUTPUT_BYTES",
+        ge=1024,
+        le=10_737_418_240,
+    )
+    ingestion_reaper_stuck_uploaded_grace_seconds: int = Field(
+        default=300,
+        alias="INGESTION_REAPER_STUCK_UPLOADED_GRACE_SECONDS",
+        ge=1,
+        le=86_400,
+    )
+    ingestion_reaper_enabled: bool = Field(
+        default=False,
+        alias="INGESTION_REAPER_ENABLED",
+    )
+    ingestion_reaper_interval_seconds: float = Field(
+        default=15.0,
+        alias="INGESTION_REAPER_INTERVAL_SECONDS",
+        ge=0.1,
+        le=3600.0,
+    )
+
     @field_validator("storage_local_root")
     @classmethod
     def validate_storage_local_root(cls, value: str) -> str:
@@ -495,6 +579,62 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Wildcard CORS origin '*' cannot be used when API_CORS_ALLOW_CREDENTIALS is true."
             )
+        if self.ingestion_backoff_max_seconds < self.ingestion_backoff_base_seconds:
+            raise ValueError(
+                "INGESTION_BACKOFF_MAX_SECONDS must be >= INGESTION_BACKOFF_BASE_SECONDS."
+            )
+        if self.ingestion_max_total_generations < self.ingestion_max_attempts:
+            raise ValueError("INGESTION_MAX_TOTAL_GENERATIONS must be >= INGESTION_MAX_ATTEMPTS.")
+        if self.ingestion_lease_ttl_seconds * 1000 <= self.db_statement_timeout_ms:
+            raise ValueError("INGESTION_LEASE_TTL_SECONDS must exceed DB_STATEMENT_TIMEOUT_MS.")
+        if self.ingestion_internal_enabled:
+            from autonomous_data_analyst.modules.datasets.ingestion_auth import (
+                parse_and_validate_keyring,
+            )
+
+            if (
+                not self.ingestion_hmac_active_key_id
+                or self.ingestion_hmac_keyring_json is None
+                or not self.ingestion_capability_active_key_id
+                or self.ingestion_capability_keyring_json is None
+            ):
+                raise ValueError(
+                    "INGESTION_HMAC_* and INGESTION_CAPABILITY_* keyrings and active key IDs "
+                    "are required when INGESTION_INTERNAL_ENABLED=true."
+                )
+            forbid_ph = self.app_env is AppEnv.PRODUCTION
+            svc_ring = parse_and_validate_keyring(
+                self.ingestion_hmac_keyring_json.get_secret_value(),
+                self.ingestion_hmac_active_key_id,
+                env_label="INGESTION_HMAC_KEYRING_JSON",
+                forbid_placeholder=forbid_ph,
+            )
+            cap_ring = parse_and_validate_keyring(
+                self.ingestion_capability_keyring_json.get_secret_value(),
+                self.ingestion_capability_active_key_id,
+                env_label="INGESTION_CAPABILITY_KEYRING_JSON",
+                forbid_placeholder=forbid_ph,
+            )
+            all_ingestion_secrets = set(svc_ring.values()) | set(cap_ring.values())
+            if set(svc_ring.values()) & set(cap_ring.values()):
+                raise ValueError(
+                    "INGESTION_HMAC_KEYRING_JSON and INGESTION_CAPABILITY_KEYRING_JSON "
+                    "must use strictly distinct secrets."
+                )
+            if (
+                self.jwt_signing_key is not None
+                and self.jwt_signing_key.get_secret_value() in all_ingestion_secrets
+            ):
+                raise ValueError(
+                    "Ingestion HMAC/capability secrets must not reuse JWT_SIGNING_KEY."
+                )
+            if (
+                self.auth_rate_limit_hmac_key is not None
+                and self.auth_rate_limit_hmac_key.get_secret_value() in all_ingestion_secrets
+            ):
+                raise ValueError(
+                    "Ingestion HMAC/capability secrets must not reuse AUTH_RATE_LIMIT_HMAC_KEY."
+                )
         return self
 
     @property

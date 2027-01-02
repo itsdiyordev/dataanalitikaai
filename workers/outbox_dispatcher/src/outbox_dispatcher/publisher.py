@@ -39,7 +39,7 @@ from taskiq_redis import RedisStreamBroker
 
 from outbox_dispatcher.errors import UnsupportedEventTypeError
 from outbox_dispatcher.models import ClaimedOutboxEvent
-from outbox_dispatcher.routing import resolve_task_name
+from outbox_dispatcher.routing import MANUAL_ACK_TASKS, resolve_task_name
 from outbox_dispatcher.settings import DispatcherSettings
 from outbox_dispatcher.transport import to_transport_envelope
 
@@ -143,16 +143,19 @@ class TaskiqRedisPublisher:
 
         # Fresh transport task_id per attempt; stable business identity is outbox_event_id.
         transport_task_id = str(uuid4())
+        labels: dict[str, object] = {
+            "queue_name": self._queue_name,
+            "outbox_event_id": str(envelope.outbox_event_id),
+            "schema_version": envelope.schema_version,
+            "correlation_id": envelope.correlation_id,
+        }
+        if task_name in MANUAL_ACK_TASKS:
+            labels["ack_type"] = "manual"
         try:
             taskiq_msg = TaskiqMessage(
                 task_id=transport_task_id,
                 task_name=task_name,
-                labels={
-                    "queue_name": self._queue_name,
-                    "outbox_event_id": str(envelope.outbox_event_id),
-                    "schema_version": envelope.schema_version,
-                    "correlation_id": envelope.correlation_id,
-                },
+                labels=labels,
                 args=[],
                 kwargs={"envelope": envelope.model_dump(mode="json")},
             )

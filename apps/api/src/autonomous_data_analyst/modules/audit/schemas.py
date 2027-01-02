@@ -67,6 +67,9 @@ class AuditAction(StrEnum):
     AUTH_REFRESH_REPLAY_DETECTED = "auth.refresh.replay_detected"
     AUTH_RATE_LIMIT_EXCEEDED = "auth.rate_limit.exceeded"
     WORKSPACE_ACCESS_DENIED = "workspace.access.denied"
+    DATASET_INGESTION_REQUESTED = "dataset.ingestion.requested"
+    DATASET_INGESTION_COMPLETED = "dataset.ingestion.completed"
+    DATASET_INGESTION_FAILED = "dataset.ingestion.failed"
 
 
 class AuditEventInput(BaseModel):

@@ -112,8 +112,16 @@ def test_lifecycle_transition_allowlists() -> None:
         in ALLOWED_VERSION_TRANSITIONS[DatasetVersionStatus.VALIDATING]
     )
     assert (
-        DatasetVersionStatus.PROFILING
+        DatasetVersionStatus.PROCESSED
         in ALLOWED_VERSION_TRANSITIONS[DatasetVersionStatus.CONVERTING]
+    )
+    assert (
+        DatasetVersionStatus.PROFILING
+        in ALLOWED_VERSION_TRANSITIONS[DatasetVersionStatus.PROCESSED]
+    )
+    assert (
+        DatasetVersionStatus.PROFILING
+        not in ALLOWED_VERSION_TRANSITIONS[DatasetVersionStatus.CONVERTING]
     )
     assert DatasetVersionStatus.READY in ALLOWED_VERSION_TRANSITIONS[DatasetVersionStatus.PROFILING]
     assert (

@@ -1,8 +1,9 @@
 """FastAPI application factory."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +19,14 @@ from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import create_storage_backend
 from autonomous_data_analyst.modules.audit.repository import AuditRepository
 from autonomous_data_analyst.modules.audit.service import AuditService
+from autonomous_data_analyst.modules.datasets.ingestion_auth import (
+    IngestionAuthService,
+    parse_and_validate_keyring,
+)
+from autonomous_data_analyst.modules.datasets.ingestion_reaper import IngestionReaper
+from autonomous_data_analyst.modules.datasets.ingestion_router import (
+    create_internal_ingestion_router,
+)
 from autonomous_data_analyst.modules.datasets.router import create_datasets_router
 from autonomous_data_analyst.modules.datasets.upload_middleware import (
     GlobalUploadAdmissionGuard,
@@ -47,6 +56,7 @@ def register_api_routers(app: FastAPI, settings: Settings) -> None:
     api_v1_router.include_router(workspaces_router)
     api_v1_router.include_router(create_datasets_router(settings))
     app.include_router(api_v1_router)
+    app.include_router(create_internal_ingestion_router())
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -64,6 +74,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             redis_manager = RedisManager.from_settings(resolved_settings)
         application.state.db_manager = db_manager
         application.state.redis_manager = redis_manager
+        reaper: IngestionReaper | None = None
+        reaper_task: asyncio.Task[None] | None = None
+        if resolved_settings.ingestion_reaper_enabled and db_manager is not None:
+            reaper = IngestionReaper(
+                settings=resolved_settings,
+                session_factory=db_manager.session_factory,
+                storage=application.state.storage_backend,
+                audit_service=application.state.audit_service,
+            )
+            reaper_task = asyncio.create_task(reaper.run_forever())
+        application.state.ingestion_reaper = reaper
         application.state.is_ready = True
         logger.info(
             "API application started",
@@ -74,12 +95,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "docs_enabled": resolved_settings.docs_enabled,
                 "database_configured": db_manager is not None,
                 "redis_configured": redis_manager is not None,
+                "ingestion_internal_enabled": resolved_settings.ingestion_internal_enabled,
+                "ingestion_reaper_enabled": reaper is not None,
             },
         )
         try:
             yield
         finally:
             application.state.is_ready = False
+            if reaper is not None and reaper_task is not None:
+                reaper.request_stop()
+                reaper_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await reaper_task
+                application.state.ingestion_reaper = None
             if redis_manager is not None:
                 await redis_manager.close()
                 application.state.redis_manager = None
@@ -117,6 +146,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.workspace_provisioner = WorkspaceProvisioningService(WorkspaceRepository())
     app.state.audit_service = AuditService(AuditRepository())
+    app.state.ingestion_reaper = None
+    if resolved_settings.ingestion_internal_enabled:
+        assert resolved_settings.ingestion_hmac_active_key_id is not None
+        assert resolved_settings.ingestion_hmac_keyring_json is not None
+        assert resolved_settings.ingestion_capability_active_key_id is not None
+        assert resolved_settings.ingestion_capability_keyring_json is not None
+        forbid_ph = resolved_settings.app_env.value == "production"
+        app.state.ingestion_auth_service = IngestionAuthService(
+            service_active_kid=resolved_settings.ingestion_hmac_active_key_id,
+            service_keyring=parse_and_validate_keyring(
+                resolved_settings.ingestion_hmac_keyring_json.get_secret_value(),
+                resolved_settings.ingestion_hmac_active_key_id,
+                env_label="INGESTION_HMAC_KEYRING_JSON",
+                forbid_placeholder=forbid_ph,
+            ),
+            capability_active_kid=resolved_settings.ingestion_capability_active_key_id,
+            capability_keyring=parse_and_validate_keyring(
+                resolved_settings.ingestion_capability_keyring_json.get_secret_value(),
+                resolved_settings.ingestion_capability_active_key_id,
+                env_label="INGESTION_CAPABILITY_KEYRING_JSON",
+                forbid_placeholder=forbid_ph,
+            ),
+        )
+    else:
+        app.state.ingestion_auth_service = None
     app.state.upload_concurrency_guard = WorkspaceUploadConcurrencyGuard(
         resolved_settings.upload_max_concurrent_per_workspace
     )

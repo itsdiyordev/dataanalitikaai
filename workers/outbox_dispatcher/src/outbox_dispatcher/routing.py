@@ -10,7 +10,12 @@ from outbox_dispatcher.errors import UnsupportedEventTypeError
 # Future business-event tasks will explicitly extend this allowlist.
 EVENT_TYPE_ROUTES: dict[tuple[str, str], str] = {
     ("diagnostic.transport_probe", "1.0"): "platform.transport_probe",
+    ("dataset.ingestion.requested", "1.0"): "datasets.ingest_version",
 }
+
+# Tasks requiring explicit manual acknowledgement inside the worker so transient
+# 503/replay-protection outages leave entries in the Redis Stream PEL.
+MANUAL_ACK_TASKS: frozenset[str] = frozenset({"datasets.ingest_version"})
 
 
 def resolve_task_name(event_type: str, schema_version: str) -> str:

@@ -42,6 +42,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from autonomous_data_analyst.bootstrap.config import Settings
 from autonomous_data_analyst.bootstrap.logging import get_trace_id
+from autonomous_data_analyst.infrastructure.outbox.envelope import OutboxEventEnvelope
+from autonomous_data_analyst.infrastructure.outbox.producer import OutboxProducer
+from autonomous_data_analyst.modules.audit.schemas import AuditAction, AuditEventInput, AuditStatus
+from autonomous_data_analyst.modules.audit.service import AuditService
 from autonomous_data_analyst.modules.datasets.enums import DatasetFileFormat
 from autonomous_data_analyst.modules.datasets.errors import (
     DatasetError,
@@ -354,6 +358,8 @@ class DatasetUploadService:
         session_factory: async_sessionmaker[AsyncSession],
         rate_limiter: RedisRateLimiter,
         concurrency_guard: WorkspaceUploadConcurrencyGuard,
+        outbox_producer: OutboxProducer | None = None,
+        audit_service: AuditService | None = None,
     ) -> None:
         self._settings = settings
         self._storage = storage
@@ -363,6 +369,8 @@ class DatasetUploadService:
         self._session_factory = session_factory
         self._rate_limiter = rate_limiter
         self._concurrency = concurrency_guard
+        self._outbox = outbox_producer if outbox_producer is not None else OutboxProducer()
+        self._audit = audit_service
 
     def _lease_ttl_seconds(self) -> float:
         return float(self._settings.upload_idempotency_stale_seconds)
@@ -1562,6 +1570,51 @@ class DatasetUploadService:
                         request_fingerprint=final_fingerprint,
                         now=now,
                     )
+
+                    if self._settings.ingestion_dispatch_enabled:
+                        await self._outbox.append_event(
+                            session,
+                            OutboxEventEnvelope(
+                                event_type="dataset.ingestion.requested",
+                                schema_version="1.0",
+                                aggregate_type="dataset_version",
+                                aggregate_id=version.id,
+                                correlation_id=trace_id,
+                                idempotency_key=f"dataset_ingestion_requested:v1:{version.id}:1",
+                                created_at=now,
+                                available_at=None,
+                                payload={
+                                    "workspace_id": str(ws_id),
+                                    "dataset_id": str(target_ds_id),
+                                    "dataset_version_id": str(version.id),
+                                    "file_format": version.file_format,
+                                    "raw_sha256": stored_meta.sha256,
+                                    "raw_file_size_bytes": stored_meta.size_bytes,
+                                    "generation": 1,
+                                    "attempt_reason": "initial_upload",
+                                    "processing_options_version": 1,
+                                },
+                            ),
+                        )
+                        if self._audit is not None:
+                            await self._audit.record_event(
+                                session,
+                                AuditEventInput(
+                                    action_type=AuditAction.DATASET_INGESTION_REQUESTED.value,
+                                    resource_type="dataset_version",
+                                    resource_id=str(version.id),
+                                    status=AuditStatus.ALLOWED,
+                                    actor_user_id=user_id,
+                                    workspace_id=ws_id,
+                                    trace_id=trace_id,
+                                    metadata={
+                                        "file_format": version.file_format,
+                                        "generation": 1,
+                                        "attempt_reason": "initial_upload",
+                                    },
+                                ),
+                                now=now,
+                            )
 
                     commit_attempted = True
                     await session.commit()

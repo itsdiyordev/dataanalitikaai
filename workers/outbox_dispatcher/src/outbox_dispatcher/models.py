@@ -20,6 +20,7 @@ class ClaimedOutboxEvent:
     idempotency_key: str | None
     created_at: datetime
     attempt_count: int
+    max_attempts: int
     lease_owner: str
     lease_expires_at: datetime
 
@@ -45,3 +46,14 @@ class PublishCompletionResult:
 
     event_id: UUID
     published_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DeadLetterResult:
+    """Summary returned after a fenced ``mark_dead_letter`` transition succeeds."""
+
+    event_id: UUID
+    attempt_count: int
+    dead_lettered_at: datetime
+    last_error_code: str
+    last_error_at: datetime

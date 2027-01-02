@@ -52,6 +52,7 @@ class OutboxEventEnvelope(BaseModel):
     correlation_id: str | None = Field(default=None, max_length=128)
     idempotency_key: str | None = Field(default=None, max_length=255)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    available_at: datetime | None = Field(default=None)
 
     @field_validator("event_type")
     @classmethod
@@ -105,6 +106,15 @@ class OutboxEventEnvelope(BaseModel):
     def validate_created_at_utc(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("created_at must be timezone-aware (UTC).")
+        return value.astimezone(UTC)
+
+    @field_validator("available_at")
+    @classmethod
+    def validate_available_at_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("available_at must be timezone-aware (UTC).")
         return value.astimezone(UTC)
 
     @field_validator("payload")

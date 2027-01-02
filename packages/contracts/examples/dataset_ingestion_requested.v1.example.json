@@ -1,0 +1,11 @@
+{
+  "workspace_id": "33333333-3333-4333-8333-333333333333",
+  "dataset_id": "44444444-4444-4444-8444-444444444444",
+  "dataset_version_id": "22222222-2222-4222-8222-222222222222",
+  "file_format": "csv",
+  "raw_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "raw_file_size_bytes": 1048576,
+  "generation": 1,
+  "attempt_reason": "initial_upload",
+  "processing_options_version": 1
+}

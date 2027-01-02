@@ -163,7 +163,7 @@ def test_audit_schema_indexes_triggers_and_restricted_role(migrated_audit_db: st
                 rev = await conn.run_sync(
                     lambda c: MigrationContext.configure(c).get_current_revision()
                 )
-                assert rev == "0010_upload_recovery_attempts"
+                assert rev == "0011_dataset_ingestion_pipeline"
 
                 indexes = set(
                     (

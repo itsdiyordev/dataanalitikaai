@@ -166,6 +166,11 @@ class DatasetVersionProcessingUpdateInput(BaseModel):
     parquet_storage_key: str | None = Field(default=None, max_length=512)
     file_size_bytes: int | None = Field(default=None, ge=0)
     sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    parquet_file_size_bytes: int | None = Field(default=None, ge=0)
+    parquet_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    parser_name: str | None = Field(default=None, min_length=1, max_length=64)
+    parser_version: str | None = Field(default=None, min_length=1, max_length=32)
+    schema_contract_version: int | None = Field(default=None, ge=1)
     row_count: int | None = Field(default=None, ge=0)
     col_count: int | None = Field(default=None, ge=0)
     error_code: str | None = Field(default=None, max_length=64)
@@ -179,7 +184,7 @@ class DatasetVersionProcessingUpdateInput(BaseModel):
     def validate_key(cls, value: str | None) -> str | None:
         return _validate_storage_key(value)
 
-    @field_validator("sha256")
+    @field_validator("sha256", "parquet_sha256")
     @classmethod
     def validate_sha256(cls, value: str | None) -> str | None:
         if value is None:

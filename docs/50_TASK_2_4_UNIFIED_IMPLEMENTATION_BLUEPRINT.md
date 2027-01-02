@@ -7,13 +7,13 @@
 | **Документ** | `docs/50_TASK_2_4_UNIFIED_IMPLEMENTATION_BLUEPRINT.md` |
 | **Задача** | `TASK 2.4.0 — Final Architecture Remediation` |
 | **Тип документа** | **DESIGN-ONLY MASTER BLUEPRINT** (код, миграции, зависимости, lockfile, Docker и CI НЕ изменялись) |
-| **Статус** | `REMEDIATED DESIGN — AWAITING INDEPENDENT REVIEW & PROJECT OWNER APPROVAL` |
-| **Базовый коммит (`main`)** | `b6e1c47090a5e5ab2d205956a4a3ac8b317acc61` (миграция `0010_upload_recovery_attempts`) |
+| **Статус** | **`APPROVED & IMPLEMENTED` (TASK 2.4)** |
+| **Базовый коммит (`main`)** | `dc8e4c0335ab1d77de5d7b86d30dbb2485760094` (миграция `0011_dataset_ingestion_pipeline`) |
 | **Нормативные детали** | [47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md](./47_DATASET_INGESTION_PIPELINE_ARCHITECTURE.md), [48_DATASET_INGESTION_EVENT_CONTRACTS.md](./48_DATASET_INGESTION_EVENT_CONTRACTS.md), [49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md](./49_DATASET_INGESTION_FAILURE_AND_RECOVERY.md) |
 | **Режим будущей реализации** | **ОДНА мастер-задача (`TASK 2.4`)** под один Master Implementation Prompt |
 
-> [!IMPORTANT]
-> Этот документ консолидирует бывшие `TASK 2.4.1`–`2.4.6` в **один** согласованный объём поставки. Все решения `ING-DEC-01`–`ING-DEC-06` остаются **`PROPOSED`** до явного утверждения Project Owner. Решения `OD-006`, `OD-008` (XLSX) и `OD-014` (RLS) остаются **`OPEN`**. Реализация `TASK 2.4` ещё **не начата**.
+> [!NOTE]
+> Все шесть решений **`ING-DEC-01`–`ING-DEC-06`** явно утверждены Project Owner (**`APPROVED`**, 2027-01-02) и реализованы в рамках **`TASK 2.4`**. Решения `OD-006`, `OD-008` (XLSX) и `OD-014` (RLS) остаются **`OPEN`**. Операционный runbook: [51_DATASET_INGESTION_OPERATIONAL_RUNBOOK.md](./51_DATASET_INGESTION_OPERATIONAL_RUNBOOK.md).
 
 ---
 
@@ -28,16 +28,16 @@
 
 ---
 
-## 2. Реестр решений `ING-DEC-01` – `ING-DEC-06` (все `PROPOSED`)
+## 2. Реестр решений `ING-DEC-01` – `ING-DEC-06` (**`APPROVED`**)
 
 | ID | Решение | Статус | Ключевое требование |
 |---|---|---|---|
-| **ING-DEC-01** | Ввести статус **`processed`** (`uploaded → validating → converting → processed`; будущая `TASK 2.5`: `processed → profiling → ready`) | `PROPOSED` | `profile_json`/`quality_report_json`/`quality_score` строго `NULL`; `FR-014`/`AC-FR-014` меняются только после апрува Owner. |
-| **ING-DEC-02** | **Option A:** Scoped Internal Ingestion API | `PROPOSED` | Полная изоляция `taskiq_worker`. |
-| **ING-DEC-03** | **Zero-copy** для загруженного `.parquet` | `PROPOSED` | `parquet_storage_key = raw_storage_key`; неизменные raw `sha256`/`file_size_bytes`; ref-check до `delete_object()`. |
-| **ING-DEC-04** | Аддитивные `max_attempts` и `dead_lettered_at` в `outbox_events` | `PROPOSED` | `01_create_outbox_dispatcher_role.sql`: `GRANT UPDATE (..., dead_lettered_at)`, **БЕЗ** `UPDATE` на `max_attempts`. |
-| **ING-DEC-05** | Разделённые **HMAC-SHA256** домены (`INGESTION_HMAC_*` + API-only `INGESTION_CAPABILITY_*`) + **fail-closed** Redis replay protection | `PROPOSED` | Сетевая изоляция обязательна; без fallback на PG при сбое Redis. |
-| **ING-DEC-06** | `max_attempts=3`, `max_total_generations=10`, `processing_timeout=180s`, `lease_ttl=60s`, `heartbeat=15s`, `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` | `PROPOSED` | `15 <= 60/4`, `60 > 15+10`, `180+15+10=205 < 300`, `12` продлений за задачу. |
+| **ING-DEC-01** | Ввести статус **`processed`** (`uploaded → validating → converting → processed`; будущая `TASK 2.5`: `processed → profiling → ready`) | **`APPROVED`** | `profile_json`/`quality_report_json`/`quality_score` строго `NULL`; `FR-014`/`AC-FR-014` синхронизированы. |
+| **ING-DEC-02** | **Option A:** Scoped Internal Ingestion API | **`APPROVED`** | Полная изоляция `taskiq_worker`. |
+| **ING-DEC-03** | **Zero-copy** для загруженного `.parquet` | **`APPROVED`** | `parquet_storage_key = raw_storage_key`; неизменные raw `sha256`/`file_size_bytes`; ref-check до `delete_object()`. |
+| **ING-DEC-04** | Аддитивные `max_attempts` и `dead_lettered_at` в `outbox_events` | **`APPROVED`** | `01_create_outbox_dispatcher_role.sql`: `GRANT UPDATE (..., dead_lettered_at)`, **БЕЗ** `UPDATE` на `max_attempts`. |
+| **ING-DEC-05** | Разделённые **HMAC-SHA256** домены (`INGESTION_HMAC_*` + API-only `INGESTION_CAPABILITY_*`) + **fail-closed** Redis replay protection | **`APPROVED`** | Сетевая изоляция обязательна; без fallback на PG при сбое Redis. |
+| **ING-DEC-06** | `max_attempts=3`, `max_total_generations=10`, `processing_timeout=180s`, `lease_ttl=60s`, `heartbeat=15s`, `REDIS_PENDING_IDLE_TIMEOUT_MS=300_000` | **`APPROVED`** | `15 <= 60/4`, `60 > 15+10`, `180+15+10=205 < 300`, `12` продлений за задачу. |
 
 ---
 

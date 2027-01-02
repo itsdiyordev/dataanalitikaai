@@ -23,8 +23,10 @@ from autonomous_data_analyst.bootstrap.config import Settings
 from autonomous_data_analyst.bootstrap.logging import get_trace_id
 from autonomous_data_analyst.infrastructure.database.dependencies import get_db_session
 from autonomous_data_analyst.infrastructure.database.engine import DatabaseManager
+from autonomous_data_analyst.infrastructure.outbox.producer import OutboxProducer
 from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import get_storage_backend
+from autonomous_data_analyst.modules.audit.service import AuditService
 from autonomous_data_analyst.modules.datasets.errors import DatasetValidationError
 from autonomous_data_analyst.modules.datasets.idempotency import UploadIdempotencyRepository
 from autonomous_data_analyst.modules.datasets.repository import DatasetRepository
@@ -71,6 +73,7 @@ def get_upload_service(
         fail_closed=settings.rate_limit_fail_closed,
     )
     concurrency_guard: WorkspaceUploadConcurrencyGuard = request.app.state.upload_concurrency_guard
+    audit_service = getattr(request.app.state, "audit_service", None)
     dataset_repo = DatasetRepository()
     return DatasetUploadService(
         settings=settings,
@@ -81,6 +84,8 @@ def get_upload_service(
         session_factory=db_manager.session_factory,
         rate_limiter=rate_limiter,
         concurrency_guard=concurrency_guard,
+        outbox_producer=OutboxProducer(),
+        audit_service=audit_service if isinstance(audit_service, AuditService) else None,
     )
 
 

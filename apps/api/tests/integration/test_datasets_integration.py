@@ -206,7 +206,7 @@ def test_migration_0007_upgrade_downgrade_reupgrade_preserves_phase1(
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0010_upload_recovery_attempts"
+                    assert rev == "0011_dataset_ingestion_pipeline"
                     ws_cnt = (
                         await conn.execute(
                             text("SELECT count(*) FROM public.workspaces WHERE id = :ws"),
@@ -437,6 +437,24 @@ def test_workspace_isolation_lifecycle_and_concurrency(migrated_ds_db: str) -> N
                     s, ctx_a, ds_a_id, v1_id, DatasetVersionStatus.CONVERTING
                 )
                 await svc.transition_version_status(
+                    s,
+                    ctx_a,
+                    ds_a_id,
+                    v1_id,
+                    DatasetVersionStatus.PROCESSED,
+                    updates=DatasetVersionProcessingUpdateInput(
+                        parquet_storage_key=f"workspaces/{ws_a}/datasets/{ds_a_id}/v1/data.parquet",
+                        parquet_sha256="a" * 64,
+                        parquet_file_size_bytes=123,
+                        row_count=10,
+                        col_count=2,
+                        table_schema={"schema_contract_version": 1, "columns": []},
+                        parser_name="tabular_processing.pyarrow",
+                        parser_version="27.0.0",
+                        schema_contract_version=1,
+                    ),
+                )
+                await svc.transition_version_status(
                     s, ctx_a, ds_a_id, v1_id, DatasetVersionStatus.PROFILING
                 )
                 # Cannot mark ready without parquet_storage_key and sha256.
@@ -587,9 +605,27 @@ def test_version_immutability_integrity_metadata_concurrency_and_tx_rollback(
                     s, ctx_a, ds_a1_id, v1_id, DatasetVersionStatus.CONVERTING
                 )
                 await svc.transition_version_status(
+                    s,
+                    ctx_a,
+                    ds_a1_id,
+                    v1_id,
+                    DatasetVersionStatus.PROCESSED,
+                    updates=DatasetVersionProcessingUpdateInput(
+                        parquet_storage_key=f"workspaces/{ws_a}/datasets/{ds_a1_id}/v1/d.pq",
+                        parquet_sha256="c" * 64,
+                        parquet_file_size_bytes=100,
+                        row_count=10,
+                        col_count=2,
+                        table_schema={"schema_contract_version": 1, "columns": []},
+                        parser_name="tabular_processing.pyarrow",
+                        parser_version="27.0.0",
+                        schema_contract_version=1,
+                    ),
+                )
+                await svc.transition_version_status(
                     s, ctx_a, ds_a1_id, v1_id, DatasetVersionStatus.PROFILING
                 )
-                # Missing row_count / col_count / file_size_bytes must fail.
+                # Missing sha256 / file_size_bytes must still fail READY check.
                 with pytest.raises(DatasetValidationError):
                     await svc.transition_version_status(
                         s,
@@ -599,9 +635,6 @@ def test_version_immutability_integrity_metadata_concurrency_and_tx_rollback(
                         DatasetVersionStatus.READY,
                         updates=DatasetVersionProcessingUpdateInput(
                             parquet_storage_key=f"workspaces/{ws_a}/datasets/{ds_a1_id}/v1/d.pq",
-                            sha256="c" * 64,
-                            file_size_bytes=100,
-                            row_count=10,
                         ),
                     )
                 # Full metadata promotes v1 to READY.
@@ -629,6 +662,24 @@ def test_version_immutability_integrity_metadata_concurrency_and_tx_rollback(
                     )
                     await svc.transition_version_status(
                         s, ctx_x, ds_x, vx, DatasetVersionStatus.CONVERTING
+                    )
+                    await svc.transition_version_status(
+                        s,
+                        ctx_x,
+                        ds_x,
+                        vx,
+                        DatasetVersionStatus.PROCESSED,
+                        updates=DatasetVersionProcessingUpdateInput(
+                            parquet_storage_key=f"workspaces/{ctx_x.workspace_id}/d/{ds_x}/{tag}.pq",
+                            parquet_sha256=("d" if tag == "v2" else "e") * 64,
+                            parquet_file_size_bytes=200,
+                            row_count=20,
+                            col_count=3,
+                            table_schema={"schema_contract_version": 1, "columns": []},
+                            parser_name="tabular_processing.pyarrow",
+                            parser_version="27.0.0",
+                            schema_contract_version=1,
+                        ),
                     )
                     await svc.transition_version_status(
                         s, ctx_x, ds_x, vx, DatasetVersionStatus.PROFILING

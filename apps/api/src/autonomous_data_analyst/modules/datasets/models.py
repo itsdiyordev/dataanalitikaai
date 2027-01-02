@@ -150,8 +150,41 @@ class DatasetVersion(Base):
         CheckConstraint("row_count IS NULL OR row_count >= 0", name="row_count_non_negative"),
         CheckConstraint("col_count IS NULL OR col_count >= 0", name="col_count_non_negative"),
         CheckConstraint(
-            "status IN ('uploaded', 'validating', 'converting', 'profiling', 'ready', 'failed')",
+            "status IN ('uploaded', 'validating', 'converting', 'processed', "
+            "'profiling', 'ready', 'failed')",
             name="status_allowlist",
+        ),
+        CheckConstraint(
+            "parquet_file_size_bytes IS NULL OR parquet_file_size_bytes >= 0",
+            name="parquet_size_non_negative",
+        ),
+        CheckConstraint(
+            "parquet_sha256 IS NULL OR (length(parquet_sha256) = 64 "
+            "AND parquet_sha256 ~ '^[0-9a-f]{64}$')",
+            name="parquet_sha256_hex64",
+        ),
+        CheckConstraint(
+            "schema_contract_version IS NULL OR schema_contract_version > 0",
+            name="schema_contract_version_positive",
+        ),
+        CheckConstraint(
+            "ingestion_attempt_count >= 0",
+            name="ingestion_attempt_count_non_negative",
+        ),
+        CheckConstraint(
+            "ingestion_generation_count >= 1",
+            name="ingestion_generation_count_positive",
+        ),
+        CheckConstraint(
+            "(ingestion_lease_owner IS NULL AND ingestion_lease_expires_at IS NULL) "
+            "OR (ingestion_lease_owner IS NOT NULL AND ingestion_lease_expires_at IS NOT NULL)",
+            name="ingestion_lease_consistency",
+        ),
+        CheckConstraint(
+            "(ingestion_completed_attempt_id IS NULL AND ingestion_completed_lease_token IS NULL) "
+            "OR (ingestion_completed_attempt_id IS NOT NULL "
+            "AND ingestion_completed_lease_token IS NOT NULL)",
+            name="ingestion_completed_identity_consistency",
         ),
         CheckConstraint(
             "schema_json IS NULL OR jsonb_typeof(schema_json) IN ('object', 'array')",
@@ -192,6 +225,21 @@ class DatasetVersion(Base):
             "created_at",
         ),
         Index("ix_dataset_versions_dataset_status", "dataset_id", "status"),
+        Index(
+            "ix_dataset_versions_ingestion_lease_expiry",
+            "ingestion_lease_expires_at",
+            postgresql_where=text("ingestion_lease_owner IS NOT NULL"),
+        ),
+        Index(
+            "ix_dataset_versions_status_updated",
+            "status",
+            "ingestion_updated_at",
+        ),
+        Index(
+            "ix_dataset_versions_uploaded_recovery",
+            "created_at",
+            postgresql_where=text("status = 'uploaded' AND ingestion_lease_owner IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -205,6 +253,11 @@ class DatasetVersion(Base):
     parquet_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parquet_file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    parquet_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    schema_contract_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     row_count: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     col_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(
@@ -213,6 +266,39 @@ class DatasetVersion(Base):
         server_default=text("'uploaded'"),
     )
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ingestion_attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    ingestion_generation_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
+    )
+    ingestion_lease_owner: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    ingestion_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ingestion_completed_attempt_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True
+    )
+    ingestion_completed_lease_token: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True
+    )
+    ingestion_next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ingestion_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ingestion_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ingestion_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ingestion_last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     schema_json: Mapped[dict[str, Any] | list[Any] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
@@ -227,3 +313,76 @@ class DatasetVersion(Base):
         JSONB(none_as_null=True), nullable=True
     )
     created_at: Mapped[CreatedAtUTC]
+
+
+class DatasetIngestionArtifact(Base):
+    """Durable staging and orphan-cleanup ledger for normalized Parquet artifacts (TASK 2.4)."""
+
+    __tablename__ = "dataset_ingestion_artifacts"
+    __table_args__ = (
+        CheckConstraint(
+            "artifact_kind IN ('parquet_normalized')",
+            name="kind_allowlist",
+        ),
+        CheckConstraint(
+            "status IN ('staging', 'committed', 'pending_delete', 'deleted')",
+            name="status_allowlist",
+        ),
+        CheckConstraint(
+            "sha256 IS NULL OR (length(sha256) = 64 AND sha256 ~ '^[0-9a-f]{64}$')",
+            name="sha256_hex64",
+        ),
+        CheckConstraint(
+            "size_bytes IS NULL OR size_bytes >= 0",
+            name="size_non_negative",
+        ),
+        CheckConstraint(
+            "delete_attempt_count >= 0",
+            name="delete_attempts_non_negative",
+        ),
+        Index(
+            "ix_ingestion_artifacts_cleanup",
+            "status",
+            "updated_at",
+            postgresql_where=text("status IN ('staging', 'pending_delete')"),
+        ),
+        Index(
+            "ix_ingestion_artifacts_version",
+            "dataset_version_id",
+            "status",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    dataset_version_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    workspace_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    artifact_kind: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'parquet_normalized'"),
+    )
+    attempt_lease_token: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'staging'"),
+    )
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    delete_attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("clock_timestamp()"),
+    )
+    updated_at: Mapped[UpdatedAtUTC]

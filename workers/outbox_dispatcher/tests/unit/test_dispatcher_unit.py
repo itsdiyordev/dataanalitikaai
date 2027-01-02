@@ -150,6 +150,7 @@ def test_transport_routing_envelope_and_redis_settings() -> None:
         idempotency_key="idem_u1",
         created_at=datetime.now(UTC),
         attempt_count=1,
+        max_attempts=20,
         lease_owner=str(uuid4()),
         lease_expires_at=datetime.now(UTC),
     )

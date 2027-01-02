@@ -12,11 +12,12 @@ class DatasetStatus(StrEnum):
 
 
 class DatasetVersionStatus(StrEnum):
-    """Processing lifecycle states aligned with SRS FR-014."""
+    """Processing lifecycle states aligned with SRS FR-014 and ING-DEC-01."""
 
     UPLOADED = "uploaded"
     VALIDATING = "validating"
     CONVERTING = "converting"
+    PROCESSED = "processed"
     PROFILING = "profiling"
     READY = "ready"
     FAILED = "failed"
@@ -44,6 +45,9 @@ ALLOWED_VERSION_TRANSITIONS: dict[DatasetVersionStatus, frozenset[DatasetVersion
         {DatasetVersionStatus.CONVERTING, DatasetVersionStatus.FAILED}
     ),
     DatasetVersionStatus.CONVERTING: frozenset(
+        {DatasetVersionStatus.PROCESSED, DatasetVersionStatus.FAILED}
+    ),
+    DatasetVersionStatus.PROCESSED: frozenset(
         {DatasetVersionStatus.PROFILING, DatasetVersionStatus.FAILED}
     ),
     DatasetVersionStatus.PROFILING: frozenset(

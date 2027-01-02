@@ -68,6 +68,11 @@ class OutboxEvent(Base):
         nullable=False,
         server_default=text("0"),
     )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("20"),
+    )
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -80,9 +85,13 @@ class OutboxEvent(Base):
     )
     last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
         CheckConstraint("jsonb_typeof(payload) = 'object'", name="payload_is_object"),
         CheckConstraint("length(btrim(event_type)) > 0", name="event_type_non_empty"),
         CheckConstraint("length(btrim(schema_version)) > 0", name="schema_version_non_empty"),
@@ -103,19 +112,28 @@ class OutboxEvent(Base):
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
-        # Dispatcher query: WHERE published_at IS NULL AND next_attempt_at <= now()
-        # ORDER BY next_attempt_at, created_at FOR UPDATE SKIP LOCKED.
+        # Dispatcher query: WHERE published_at IS NULL AND dead_lettered_at IS NULL
+        # AND next_attempt_at <= now() ORDER BY next_attempt_at, created_at FOR UPDATE SKIP LOCKED.
         Index(
             "ix_outbox_events_pending_dispatch",
             "next_attempt_at",
             "created_at",
-            postgresql_where=text("published_at IS NULL"),
+            postgresql_where=text("published_at IS NULL AND dead_lettered_at IS NULL"),
         ),
-        # Stale lease recovery: WHERE published_at IS NULL AND lease_expires_at <= now().
+        # Stale lease recovery: WHERE published_at IS NULL AND dead_lettered_at IS NULL
+        # AND lease_expires_at <= now().
         Index(
             "ix_outbox_events_lease_recovery",
             "lease_expires_at",
-            postgresql_where=text("published_at IS NULL AND lease_expires_at IS NOT NULL"),
+            postgresql_where=text(
+                "published_at IS NULL AND dead_lettered_at IS NULL AND lease_expires_at IS NOT NULL"
+            ),
+        ),
+        # Operator DLQ inspection lookup.
+        Index(
+            "ix_outbox_events_dead_lettered",
+            "dead_lettered_at",
+            postgresql_where=text("dead_lettered_at IS NOT NULL"),
         ),
         # Diagnostic / audit lookup by owning aggregate.
         Index("ix_outbox_events_aggregate", "aggregate_type", "aggregate_id"),

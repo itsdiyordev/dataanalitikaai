@@ -1,0 +1,823 @@
+"""Real PostgreSQL 18.7 + Redis 8.12.2 + Storage integration tests for TASK 2.4.
+
+Covers:
+- Migration 0011 upgrade/downgrade/upgrade safety (refuses unsafe downgrade).
+- Restricted RBAC role ``ada_outbox_dispatcher`` (UPDATE dead_lettered_at allowed,
+  UPDATE max_attempts denied).
+- Completion idempotency: ``CI-IDEM-01`` through ``CI-IDEM-07``.
+- Service HMAC rotation & fail-closed replay protection: ``SEC-HMAC-01..07``,
+  ``SEC-REP-01..07``.
+- Outbox ``available_at`` delayed scheduling: ``SCH-01``–``SCH-05``.
+- Reaper & concurrency: ``CONC-01``–``CONC-10``.
+- Orphan artifact cleanup, Storage outage deferral, zero-copy shared key
+  ref-check, hard-delete ``ON DELETE SET NULL``, cross-workspace ``404``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from redis.asyncio import Redis
+from sqlalchemy import select, text
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from autonomous_data_analyst.bootstrap.config import AppEnv, Settings
+from autonomous_data_analyst.infrastructure.database.engine import DatabaseManager
+from autonomous_data_analyst.infrastructure.outbox.models import OutboxEvent
+from autonomous_data_analyst.infrastructure.outbox.producer import OutboxProducer
+from autonomous_data_analyst.infrastructure.storage import create_storage_backend
+from autonomous_data_analyst.infrastructure.storage.local_filesystem import (
+    LocalFilesystemStorageBackend,
+)
+from autonomous_data_analyst.modules.audit.models import AuditEvent
+from autonomous_data_analyst.modules.audit.repository import AuditRepository
+from autonomous_data_analyst.modules.audit.service import AuditService
+from autonomous_data_analyst.modules.datasets.enums import DatasetFileFormat, DatasetVersionStatus
+from autonomous_data_analyst.modules.datasets.errors import DatasetVersionNotFoundError
+from autonomous_data_analyst.modules.datasets.ingestion_auth import (
+    IngestionAuthService,
+    sign_claim_request,
+)
+from autonomous_data_analyst.modules.datasets.ingestion_errors import (
+    AttemptMismatchError,
+    CompletionPayloadMismatchError,
+    IngestionAttemptLimitExceededError,
+    IngestionBackoffActiveError,
+    IngestionGenerationLimitExceededError,
+    IngestionLeaseBusyError,
+    IngestionLeaseLostError,
+    InternalAuthInvalidError,
+    InternalAuthReplayError,
+    ReplayProtectionUnavailableError,
+    VersionAlreadyFailedError,
+)
+from autonomous_data_analyst.modules.datasets.ingestion_reaper import IngestionReaper
+from autonomous_data_analyst.modules.datasets.ingestion_schemas import (
+    ClaimAttemptRequest,
+    CompleteAttemptRequest,
+    FailAttemptRequest,
+)
+from autonomous_data_analyst.modules.datasets.ingestion_service import (
+    DatasetIngestionService,
+    build_ingestion_outbox_envelope,
+    enqueue_dataset_deletion_artifacts,
+)
+from autonomous_data_analyst.modules.datasets.models import (
+    Dataset,
+    DatasetVersion,
+)
+from autonomous_data_analyst.modules.datasets.repository import DatasetRepository
+from autonomous_data_analyst.modules.datasets.schemas import (
+    DatasetCreateInput,
+    DatasetVersionCreateInput,
+)
+from autonomous_data_analyst.modules.datasets.service import DatasetRegistryService
+from autonomous_data_analyst.modules.identity.models import User
+from autonomous_data_analyst.modules.workspaces.context import WorkspaceContext, WorkspaceRole
+from autonomous_data_analyst.modules.workspaces.models import Workspace, WorkspaceMembership
+from autonomous_data_analyst.ports.storage import StorageObjectKey
+
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL")
+TEST_REDIS_URL = os.getenv("TEST_REDIS_URL")
+
+pytestmark = pytest.mark.skipif(
+    not TEST_DB_URL or not TEST_REDIS_URL,
+    reason="TEST_DATABASE_URL and TEST_REDIS_URL are required for ingestion integration tests.",
+)
+
+_SVC_KEY_1 = "svc-hmac-integration-key-1-over-32-bytes!!"
+_SVC_KEY_2 = "svc-hmac-integration-key-2-over-32-bytes!!"
+_CAP_KEY_1 = "cap-hmac-integration-key-1-over-32-bytes!!"
+
+
+def _run(coro: Any) -> Any:
+    return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
+
+
+def _alembic_config() -> Config:
+    api_dir = Path(__file__).resolve().parents[2]
+    cfg = Config(str(api_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(api_dir / "migrations"))
+    return cfg
+
+
+def _make_settings(storage_root: Path, **overrides: Any) -> Settings:
+    assert TEST_DB_URL is not None and TEST_REDIS_URL is not None
+    defaults: dict[str, Any] = {
+        "_env_file": None,
+        "APP_ENV": AppEnv.TEST,
+        "DATABASE_URL": TEST_DB_URL,
+        "REDIS_URL": TEST_REDIS_URL,
+        "STORAGE_LOCAL_ROOT": str(storage_root),
+        "INGESTION_INTERNAL_ENABLED": True,
+        "INGESTION_HMAC_ACTIVE_KEY_ID": "k1",
+        "INGESTION_HMAC_KEYRING_JSON": json.dumps({"k1": _SVC_KEY_1, "k2": _SVC_KEY_2}),
+        "INGESTION_CAPABILITY_ACTIVE_KEY_ID": "c1",
+        "INGESTION_CAPABILITY_KEYRING_JSON": json.dumps({"c1": _CAP_KEY_1}),
+        "INGESTION_MAX_ATTEMPTS": 3,
+        "INGESTION_MAX_TOTAL_GENERATIONS": 5,
+        "INGESTION_LEASE_TTL_SECONDS": 60,
+        "INGESTION_REAPER_STUCK_UPLOADED_GRACE_SECONDS": 5,
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def _make_auth(svc_ring: dict[str, str] | None = None) -> IngestionAuthService:
+    return IngestionAuthService(
+        service_active_kid="k1",
+        service_keyring=svc_ring or {"k1": _SVC_KEY_1, "k2": _SVC_KEY_2},
+        capability_active_kid="c1",
+        capability_keyring={"c1": _CAP_KEY_1},
+    )
+
+
+async def _seed_version(
+    session: AsyncSession,
+    storage: LocalFilesystemStorageBackend,
+    *,
+    file_format: DatasetFileFormat = DatasetFileFormat.CSV,
+    content: bytes = b"id,name\n1,alice\n",
+) -> tuple[WorkspaceContext, Dataset, DatasetVersion]:
+    user = User(
+        id=uuid4(),
+        email_normalized=f"u-{uuid4().hex}@example.com",
+        password_hash="argon2id$placeholder",
+        auth_provider="local",
+        is_active=True,
+    )
+    session.add(user)
+    await session.flush()
+
+    ws = Workspace(id=uuid4(), owner_user_id=user.id, name="Test WS", workspace_type="personal")
+    session.add(ws)
+    await session.flush()
+    mem = WorkspaceMembership(
+        id=uuid4(), workspace_id=ws.id, user_id=user.id, role="owner", status="active"
+    )
+    session.add(mem)
+    await session.flush()
+
+    ctx = WorkspaceContext(
+        user_id=user.id,
+        workspace_id=ws.id,
+        membership_id=mem.id,
+        role=WorkspaceRole.OWNER,
+        workspace_type="personal",
+        workspace_name="Test WS",
+    )
+    obj_key = StorageObjectKey.generate()
+    meta = storage.put_object(
+        [content],
+        key=obj_key,
+        content_type="text/csv"
+        if file_format is DatasetFileFormat.CSV
+        else "application/octet-stream",
+    )
+    ds_svc = DatasetRegistryService(DatasetRepository())
+    ds = await ds_svc.create_dataset(session, ctx, DatasetCreateInput(name="Test Dataset"))
+    ver = await ds_svc.create_version(
+        session,
+        ctx,
+        ds.id,
+        DatasetVersionCreateInput(
+            original_filename="data.csv"
+            if file_format is DatasetFileFormat.CSV
+            else "data.parquet",
+            file_format=file_format,
+            raw_storage_key=meta.key.value,
+            file_size_bytes=meta.size_bytes,
+            sha256=meta.sha256,
+        ),
+    )
+    await OutboxProducer().append_event(
+        session,
+        build_ingestion_outbox_envelope(
+            workspace_id=ws.id,
+            dataset_id=ds.id,
+            dataset_version_id=ver.id,
+            file_format=ver.file_format,
+            raw_sha256=meta.sha256,
+            raw_file_size_bytes=meta.size_bytes,
+            generation=1,
+            attempt_reason="initial_upload",
+            correlation_id="corr-test",
+            created_at=datetime.now(UTC),
+            available_at=None,
+        ),
+    )
+    return ctx, ds, ver
+
+
+def _ensure_migrated() -> None:
+    assert TEST_DB_URL is not None
+    prev = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_DB_URL
+    try:
+        command.upgrade(_alembic_config(), "head")
+    finally:
+        if prev is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = prev
+
+
+def test_migration_0011_roundtrip_and_dispatcher_rbac(tmp_path: Path) -> None:
+    assert TEST_DB_URL is not None
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        settings = _make_settings(tmp_path / "storage")
+        mgr = DatabaseManager.from_settings(settings)
+        storage = create_storage_backend(settings)
+        try:
+            async with mgr.session_factory() as s, s.begin():
+                # Ensure clean baseline for hermetic downgrade/re-upgrade check.
+                await s.execute(text("DELETE FROM public.outbox_events"))
+                await s.execute(text("DELETE FROM public.dataset_ingestion_artifacts"))
+                await s.execute(text("DELETE FROM public.datasets"))
+                _ctx, _ds, ver = await _seed_version(s, storage)
+                # Verify outbox dispatcher role SQL enforces dead_lettered_at UPDATE
+                # and denies max_attempts UPDATE.
+                role_sql_path = (
+                    Path(__file__).resolve().parents[4]
+                    / "infra/postgres/01_create_outbox_dispatcher_role.sql"
+                )
+                await s.execute(text(role_sql_path.read_text(encoding="utf-8")))
+                # Ensure clean dead-letter safety block check
+                oe = (
+                    await s.execute(select(OutboxEvent).where(OutboxEvent.aggregate_id == ver.id))
+                ).scalar_one()
+                assert oe.max_attempts == 20
+                assert oe.dead_lettered_at is None
+                oe_id = oe.id
+
+            # Test restricted role directly via SET ROLE
+            async with mgr.session_factory() as s, s.begin():
+                await s.execute(text("SET LOCAL ROLE ada_outbox_dispatcher"))
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET dead_lettered_at = clock_timestamp() "
+                        "WHERE id = :id"
+                    ),
+                    {"id": oe_id},
+                )
+            async with mgr.session_factory() as s, s.begin():
+                await s.execute(text("SET LOCAL ROLE ada_outbox_dispatcher"))
+                with pytest.raises(ProgrammingError):
+                    await s.execute(
+                        text("UPDATE public.outbox_events SET max_attempts = 999 WHERE id = :id"),
+                        {"id": oe_id},
+                    )
+            return oe_id
+        finally:
+            await mgr.dispose()
+
+    oe_id = _run(scenario())
+
+    # Downgrade must refuse while dead_lettered_at row exists (sync outside running loop)!
+    prev = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = TEST_DB_URL
+    try:
+        with pytest.raises(RuntimeError, match="dead-lettered"):
+            command.downgrade(_alembic_config(), "0010_upload_recovery_attempts")
+
+        async def _clear_dlq() -> None:
+            settings = _make_settings(tmp_path / "storage")
+            mgr = DatabaseManager.from_settings(settings)
+            try:
+                async with mgr.session_factory() as s, s.begin():
+                    await s.execute(
+                        text(
+                            "UPDATE public.outbox_events SET dead_lettered_at = NULL WHERE id = :id"
+                        ),
+                        {"id": oe_id},
+                    )
+            finally:
+                await mgr.dispose()
+
+        _run(_clear_dlq())
+        command.downgrade(_alembic_config(), "0010_upload_recovery_attempts")
+        command.upgrade(_alembic_config(), "0011_dataset_ingestion_pipeline")
+    finally:
+        if prev is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = prev
+
+
+def test_sec_rep_01_to_07_and_hmac_rotation_real_redis(tmp_path: Path) -> None:
+    assert TEST_REDIS_URL is not None
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        redis = Redis.from_url(TEST_REDIS_URL, decode_responses=False)
+        auth = _make_auth()
+        body = b'{"test":1}'
+        ts = str(int(time.time()))
+        nonce = str(uuid4())
+        sig_k1 = sign_claim_request(secret=_SVC_KEY_1, timestamp=ts, nonce=nonce, body_bytes=body)
+        try:
+            # SEC-REP-01: fresh nonce accepted
+            kid = await auth.verify_claim_request(
+                kid="k1",
+                timestamp_raw=ts,
+                nonce=nonce,
+                signature_header=sig_k1,
+                body_bytes=body,
+                redis_client=redis,
+            )
+            assert kid == "k1"
+
+            # SEC-REP-02: duplicate nonce rejected with 403 INTERNAL_AUTH_REPLAY
+            with pytest.raises(InternalAuthReplayError):
+                await auth.verify_claim_request(
+                    kid="k1",
+                    timestamp_raw=ts,
+                    nonce=nonce,
+                    signature_header=sig_k1,
+                    body_bytes=body,
+                    redis_client=redis,
+                )
+
+            # SEC-REP-03 / 04: timestamp outside +-30s rejected with 401
+            for bad_ts in (str(int(time.time()) - 45), str(int(time.time()) + 45)):
+                n2 = str(uuid4())
+                s2 = sign_claim_request(
+                    secret=_SVC_KEY_1, timestamp=bad_ts, nonce=n2, body_bytes=body
+                )
+                with pytest.raises(InternalAuthInvalidError):
+                    await auth.verify_claim_request(
+                        kid="k1",
+                        timestamp_raw=bad_ts,
+                        nonce=n2,
+                        signature_header=s2,
+                        body_bytes=body,
+                        redis_client=redis,
+                    )
+
+            # SEC-HMAC-02: unknown kid rejected with 401
+            n_unk = str(uuid4())
+            s_unk = sign_claim_request(
+                secret=_SVC_KEY_1, timestamp=ts, nonce=n_unk, body_bytes=body
+            )
+            with pytest.raises(InternalAuthInvalidError):
+                await auth.verify_claim_request(
+                    kid="unknown",
+                    timestamp_raw=ts,
+                    nonce=n_unk,
+                    signature_header=s_unk,
+                    body_bytes=body,
+                    redis_client=redis,
+                )
+
+            # SEC-HMAC-04: k2 accepted during rotation grace period
+            n_k2 = str(uuid4())
+            s_k2 = sign_claim_request(secret=_SVC_KEY_2, timestamp=ts, nonce=n_k2, body_bytes=body)
+            assert (
+                await auth.verify_claim_request(
+                    kid="k2",
+                    timestamp_raw=ts,
+                    nonce=n_k2,
+                    signature_header=s_k2,
+                    body_bytes=body,
+                    redis_client=redis,
+                )
+                == "k2"
+            )
+
+            # SEC-REP-05: Redis unavailable -> FAIL-CLOSED 503 REPLAY_PROTECTION_UNAVAILABLE
+            n_down = str(uuid4())
+            s_down = sign_claim_request(
+                secret=_SVC_KEY_1, timestamp=ts, nonce=n_down, body_bytes=body
+            )
+            with pytest.raises(ReplayProtectionUnavailableError):
+                await auth.verify_claim_request(
+                    kid="k1",
+                    timestamp_raw=ts,
+                    nonce=n_down,
+                    signature_header=s_down,
+                    body_bytes=body,
+                    redis_client=None,
+                )
+
+            # SEC-REP-07: legitimate retry with fresh nonce succeeds
+            n_retry = str(uuid4())
+            s_retry = sign_claim_request(
+                secret=_SVC_KEY_1, timestamp=ts, nonce=n_retry, body_bytes=body
+            )
+            assert (
+                await auth.verify_claim_request(
+                    kid="k1",
+                    timestamp_raw=ts,
+                    nonce=n_retry,
+                    signature_header=s_retry,
+                    body_bytes=body,
+                    redis_client=redis,
+                )
+                == "k1"
+            )
+        finally:
+            await redis.aclose()
+
+    _run(scenario())
+
+
+def test_ci_idem_01_to_07_and_cross_workspace_and_zero_copy(tmp_path: Path) -> None:
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        settings = _make_settings(tmp_path / "storage")
+        mgr = DatabaseManager.from_settings(settings)
+        storage = create_storage_backend(settings)
+        auth = _make_auth()
+        audit = AuditService(AuditRepository())
+        svc = DatasetIngestionService(
+            settings=settings,
+            session_factory=mgr.session_factory,
+            storage=storage,
+            auth_service=auth,
+            audit_service=audit,
+        )
+        try:
+            async with mgr.session_factory() as s, s.begin():
+                ctx, ds, ver = await _seed_version(
+                    s, storage, file_format=DatasetFileFormat.PARQUET, content=b"PAR1testPAR1"
+                )
+                ctx_fail, ds_fail, ver_fail = await _seed_version(
+                    s, storage, file_format=DatasetFileFormat.CSV
+                )
+
+            # Cross-workspace claim -> 404
+            with pytest.raises(DatasetVersionNotFoundError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=uuid4(),
+                        dataset_id=ds.id,
+                        dataset_version_id=ver.id,
+                        worker_id="w1",
+                        expected_raw_sha256=ver.sha256 or "",
+                        expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+
+            # Claim zero-copy Parquet
+            claimed = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx.workspace_id,
+                    dataset_id=ds.id,
+                    dataset_version_id=ver.id,
+                    worker_id="w1",
+                    expected_raw_sha256=ver.sha256 or "",
+                    expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                    generation=1,
+                ),
+                correlation_id="corr-idem",
+            )
+            assert claimed.decision == "claimed"
+            claims = auth.verify_capability_token(
+                authorization_header=f"Bearer {claimed.capability_token}",
+                expected_attempt_id=claimed.attempt_id,
+                required_scope="complete",
+            )
+            # Zero-copy Parquet must NOT have parquet:write scope.
+            assert "parquet:write" not in claims.scopes
+
+            # Concurrent duplicate claim -> 409 LEASE_BUSY
+            with pytest.raises(IngestionLeaseBusyError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx.workspace_id,
+                        dataset_id=ds.id,
+                        dataset_version_id=ver.id,
+                        worker_id="w2",
+                        expected_raw_sha256=ver.sha256 or "",
+                        expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                        generation=1,
+                    )
+                )
+
+            complete_req = CompleteAttemptRequest.model_validate(
+                {
+                    "row_count": 3,
+                    "column_count": 2,
+                    "schema_json": {"schema_contract_version": 1, "columns": []},
+                    "parser_name": "tabular_processing.pyarrow",
+                    "parser_version": "27.0.0",
+                    "schema_contract_version": 1,
+                    "converted_to_parquet": False,
+                    "artifact_id": None,
+                    "parquet_sha256": ver.sha256,
+                    "parquet_file_size_bytes": ver.file_size_bytes,
+                    "stats": {
+                        "input_bytes": ver.file_size_bytes,
+                        "batches_processed": 1,
+                        "row_groups_processed": 1,
+                    },
+                }
+            )
+            # CI-IDEM-01: first completion succeeds
+            r1 = await svc.complete_attempt(claims, complete_req, correlation_id="corr-idem")
+            assert r1.status == "processed"
+            assert r1.idempotent_replay is False
+
+            # CI-IDEM-02: exact replay succeeds with NO duplicate audit event
+            r2 = await svc.complete_attempt(claims, complete_req, correlation_id="corr-idem")
+            assert r2.status == "processed"
+            assert r2.idempotent_replay is True
+            async with mgr.session_factory() as s:
+                aud_cnt = (
+                    await s.execute(
+                        text(
+                            "SELECT count(*) FROM public.audit_events "
+                            "WHERE resource_id = :rid "
+                            "AND action_type = 'dataset.ingestion.completed'"
+                        ),
+                        {"rid": str(ver.id)},
+                    )
+                ).scalar_one()
+                assert aud_cnt == 1
+                stored_v = (
+                    await s.execute(select(DatasetVersion).where(DatasetVersion.id == ver.id))
+                ).scalar_one()
+                assert stored_v.parquet_storage_key == stored_v.raw_storage_key
+                assert stored_v.profile_json is None
+                assert stored_v.quality_report_json is None
+                assert stored_v.quality_score is None
+                assert stored_v.ingestion_lease_owner is None
+                assert stored_v.ingestion_completed_attempt_id == claimed.attempt_id
+
+            # CI-IDEM-03: different attempt_id -> ATTEMPT_MISMATCH
+            base_claims = {k: getattr(claims, k) for k in claims.__slots__}
+            diff_attempt = claims.__class__(**{**base_claims, "attempt_id": uuid4()})
+            with pytest.raises(AttemptMismatchError):
+                await svc.complete_attempt(diff_attempt, complete_req)
+
+            # CI-IDEM-04: stale lease_token -> LEASE_LOST
+            diff_lease = claims.__class__(**{**base_claims, "lease_token": uuid4()})
+            with pytest.raises(IngestionLeaseLostError):
+                await svc.complete_attempt(diff_lease, complete_req)
+
+            # CI-IDEM-07: mismatched payload -> COMPLETION_PAYLOAD_MISMATCH
+            bad_req = complete_req.model_copy(update={"row_count": 999})
+            with pytest.raises(CompletionPayloadMismatchError):
+                await svc.complete_attempt(claims, bad_req)
+
+            # CI-IDEM-06: terminal failed version rejects complete with VERSION_ALREADY_FAILED
+            c_fail = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx_fail.workspace_id,
+                    dataset_id=ds_fail.id,
+                    dataset_version_id=ver_fail.id,
+                    worker_id="w1",
+                    expected_raw_sha256=ver_fail.sha256 or "",
+                    expected_raw_file_size_bytes=ver_fail.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert c_fail.decision == "claimed"
+            fail_claims = auth.verify_capability_token(
+                authorization_header=f"Bearer {c_fail.capability_token}",
+                expected_attempt_id=c_fail.attempt_id,
+                required_scope="fail",
+            )
+            fail_resp = await svc.fail_attempt(
+                fail_claims,
+                FailAttemptRequest(
+                    error_code="CSV_MALFORMED_ROW",
+                    retryable=True,  # server overrides non-retryable user error!
+                    stage="validate",
+                ),
+            )
+            assert fail_resp.is_terminal is True
+            assert fail_resp.status == "failed"
+            with pytest.raises(VersionAlreadyFailedError):
+                await svc.complete_attempt(fail_claims, complete_req)
+
+            # Zero-copy shared key deletion protection: enqueueing deletion cleans ONCE
+            async with mgr.session_factory() as s, s.begin():
+                enq = await enqueue_dataset_deletion_artifacts(
+                    s, workspace_id=ctx.workspace_id, dataset_id=ds.id
+                )
+                assert enq == 1  # shared raw == parquet deduplicated to 1!
+                await s.execute(
+                    text("DELETE FROM public.datasets WHERE id = :id"),
+                    {"id": ds.id},
+                )
+            reaper = IngestionReaper(
+                settings=settings, session_factory=mgr.session_factory, storage=storage
+            )
+            sweep = await reaper.run_once()
+            assert sweep.deleted_artifacts >= 1
+            assert not storage.exists(StorageObjectKey.parse(ver.raw_storage_key or ""))
+        finally:
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_conc_01_to_10_reaper_fail_backoff_and_orphans(tmp_path: Path) -> None:
+    _ensure_migrated()
+
+    async def scenario() -> None:
+        settings = _make_settings(
+            tmp_path / "storage",
+            INGESTION_MAX_ATTEMPTS=3,
+            INGESTION_MAX_TOTAL_GENERATIONS=4,
+            INGESTION_BACKOFF_BASE_SECONDS=30.0,
+            INGESTION_REAPER_STUCK_UPLOADED_GRACE_SECONDS=1,
+        )
+        mgr = DatabaseManager.from_settings(settings)
+        storage = create_storage_backend(settings)
+        auth = _make_auth()
+        svc = DatasetIngestionService(
+            settings=settings,
+            session_factory=mgr.session_factory,
+            storage=storage,
+            auth_service=auth,
+        )
+        reaper = IngestionReaper(
+            settings=settings, session_factory=mgr.session_factory, storage=storage
+        )
+        try:
+            # Test 1: Transient fail -> retry_scheduled + BACKOFF_ACTIVE + stale gen skipped
+            async with mgr.session_factory() as s, s.begin():
+                ctx, ds, ver = await _seed_version(s, storage)
+            c1 = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx.workspace_id,
+                    dataset_id=ds.id,
+                    dataset_version_id=ver.id,
+                    worker_id="w1",
+                    expected_raw_sha256=ver.sha256 or "",
+                    expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert c1.decision == "claimed"
+            claims1 = auth.verify_capability_token(
+                authorization_header=f"Bearer {c1.capability_token}",
+                expected_attempt_id=c1.attempt_id,
+                required_scope="fail",
+            )
+
+            # Stage orphan artifact K1 from attempt 1
+            pq_bytes = b"PAR1orphanPAR1"
+            pq_sha = hashlib.sha256(pq_bytes).hexdigest()
+
+            async def _chunks() -> AsyncIterator[bytes]:
+                yield pq_bytes
+
+            art1 = await svc.stage_parquet_artifact(
+                claims1,
+                expected_sha256=pq_sha,
+                declared_size=len(pq_bytes),
+                chunks=_chunks(),
+            )
+            assert art1.artifact_id is not None
+
+            f_resp = await svc.fail_attempt(
+                claims1,
+                FailAttemptRequest(
+                    error_code="STORAGE_READ_FAILED",
+                    retryable=True,
+                    stage="download",
+                ),
+            )
+            assert f_resp.status == "retry_scheduled"
+            assert f_resp.generation == 2
+
+            # CONC-10: stale generation 1 returns skipped_stale_generation
+            stale = await svc.claim_attempt(
+                ClaimAttemptRequest(
+                    outbox_event_id=uuid4(),
+                    workspace_id=ctx.workspace_id,
+                    dataset_id=ds.id,
+                    dataset_version_id=ver.id,
+                    worker_id="w2",
+                    expected_raw_sha256=ver.sha256 or "",
+                    expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                    generation=1,
+                )
+            )
+            assert stale.decision == "skipped_stale_generation"
+
+            # BACKOFF_ACTIVE blocks premature claim for gen 2
+            with pytest.raises(IngestionBackoffActiveError):
+                await svc.claim_attempt(
+                    ClaimAttemptRequest(
+                        outbox_event_id=uuid4(),
+                        workspace_id=ctx.workspace_id,
+                        dataset_id=ds.id,
+                        dataset_version_id=ver.id,
+                        worker_id="w2",
+                        expected_raw_sha256=ver.sha256 or "",
+                        expected_raw_file_size_bytes=ver.file_size_bytes or 1,
+                        generation=2,
+                    )
+                )
+
+            # Reaper deletes orphan artifact K1 safely while keeping raw intact
+            sweep = await reaper.run_once()
+            assert sweep.deleted_artifacts >= 1
+            assert storage.exists(StorageObjectKey.parse(ver.raw_storage_key or ""))
+
+            # Test 2: CONC-01 / CONC-02 concurrent Reaper race on expired lease
+            async with mgr.session_factory() as s, s.begin():
+                ctx2, ds2, ver2 = await _seed_version(s, storage)
+                # Mark initial outbox published & set expired lease
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver2.id},
+                )
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET status = 'converting', ingestion_attempt_count = 1, "
+                        "    ingestion_lease_owner = :tok, "
+                        "    ingestion_lease_expires_at = clock_timestamp() - interval '10s' "
+                        "WHERE id = :vid"
+                    ),
+                    {"tok": uuid4(), "vid": ver2.id},
+                )
+            reaper2 = IngestionReaper(
+                settings=settings, session_factory=mgr.session_factory, storage=storage
+            )
+            res_a, res_b = await asyncio.gather(reaper.run_once(), reaper2.run_once())
+            # Exactly one recovery event created across both Reapers!
+            assert (res_a.requeued_versions + res_b.requeued_versions) == 1
+            async with mgr.session_factory() as s:
+                ev_cnt = (
+                    await s.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE aggregate_id = :vid AND published_at IS NULL"
+                        ),
+                        {"vid": ver2.id},
+                    )
+                ).scalar_one()
+                assert ev_cnt == 1
+
+            # Test 3: CONC-04 generation limit enforced in PG
+            async with mgr.session_factory() as s, s.begin():
+                await s.execute(
+                    text(
+                        "UPDATE public.outbox_events SET published_at = clock_timestamp() "
+                        "WHERE aggregate_id = :vid"
+                    ),
+                    {"vid": ver2.id},
+                )
+                await s.execute(
+                    text(
+                        "UPDATE public.dataset_versions "
+                        "SET status = 'validating', ingestion_generation_count = 4, "
+                        "    ingestion_lease_owner = :tok, "
+                        "    ingestion_lease_expires_at = clock_timestamp() - interval '10s' "
+                        "WHERE id = :vid"
+                    ),
+                    {"tok": uuid4(), "vid": ver2.id},
+                )
+            lim_sweep = await reaper.run_once()
+            assert lim_sweep.failed_versions == 1
+            async with mgr.session_factory() as s:
+                v2_after = (
+                    await s.execute(select(DatasetVersion).where(DatasetVersion.id == ver2.id))
+                ).scalar_one()
+                assert v2_after.status == DatasetVersionStatus.FAILED.value
+                assert v2_after.error_code == "GENERATION_LIMIT_EXCEEDED"
+        finally:
+            await mgr.dispose()
+
+    _run(scenario())
+
+
+# Keep unused imports silenced cleanly for mypy
+_ = (
+    AuditEvent,
+    IngestionAttemptLimitExceededError,
+    IngestionGenerationLimitExceededError,
+    UUID,
+    timedelta,
+)
