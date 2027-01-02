@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.2 remediation round 3]` — 2027-01-02 (TASK 2.2 — Round 3 Hardening)
+
+> *Устранены 3 оставшихся замечания P2 третьего ревью TASK 2.2 (`0dbf921`): кросс-валидация интервала продления аренды, защита активных `in_progress`-попыток при сверке и согласованная политика `pending_object_key` для `downgrade()` на реальных завершённых загрузках.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Валидация аренды (`bootstrap/config.py`, `upload_service.py`):** добавлен `@model_validator` — при явном `UPLOAD_LEASE_RENEW_INTERVAL_SECONDS` требуется `<= UPLOAD_IDEMPOTENCY_STALE_SECONDS / 2` (например, `TTL=30s` + `interval=300s` отклоняется); добавлен защитный потолок в `_lease_renew_interval_seconds()`.
+- **Защита активных попыток в `reconcile_reservation()` / `reconcile_attempt()` (`upload_service.py`):** активный `in_progress` (`expires_at > now`) без `DatasetVersion` больше **не** очищается и возвращает `("active", None)`; добавлены проверка `expected_sha256`/`expected_size_bytes` и опциональный fencing-параметр `expected_reservation_token` (`"fencing_mismatch"`).
+- **Согласованная политика `mark_completed()` / `downgrade()` (`idempotency.py`):** после записи `DatasetVersion.raw_storage_key` `mark_completed()` атомарно очищает `pending_object_key = NULL`; реальные завершённые keyed-загрузки проходят `0010→0009→0008` чисто, тогда как unkeyed-загрузки намеренно блокируют `0010→0009` до архивации оператором.
+- **Тесты:** добавлены `test_lease_renewal_cross_field_validation` (`test_upload_unit.py`), `test_heartbeat_extends_db_expires_at_and_blocks_reclaim`, `test_reconcile_respects_lease_expiry_and_fencing`, `test_migration_downgrade_with_real_completed_uploads` (`test_upload_integration.py`).
+- **Документация:** обновлены [45_SECURE_UPLOAD_API_IMPLEMENTATION.md](./45_SECURE_UPLOAD_API_IMPLEMENTATION.md), `README.md` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.2 remediation round 2]` — 2027-01-02 (TASK 2.2 — Round 2 Hardening)
 
 > *Устранены 5 замечаний (3×P1, 2×P2) второго независимого ревью TASK 2.2 (`9896045`): обход pre-parse admission по невалидному `dataset_id`, гонка верификатора амбивалентного `COMMIT`, долговечное восстановление unkeyed-загрузок (аддитивная миграция `0010_upload_recovery_attempts`), продление аренды с fencing-токеном и безопасный отказ `downgrade()` в `0009`/`0010`.*

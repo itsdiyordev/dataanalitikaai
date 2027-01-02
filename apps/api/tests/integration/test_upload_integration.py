@@ -1153,7 +1153,21 @@ def test_commit_verifier_waits_for_tx3_lock_and_handles_all_outcomes(
                 assert storage.exists(meta_c.key)
                 c_release.set()
                 await tx3_c
-                # Recovery after lock release cleans up the unreferenced orphan safely.
+                # While lease is still active, reconciliation MUST NOT delete the object!
+                st_active, _ = await wait_svc.reconcile_attempt(
+                    workspace_id=ws_id, attempt_id=res_c
+                )
+                assert st_active == "active"
+                assert storage.exists(meta_c.key)
+                # Once lease expires, recovery safely cleans up the unreferenced orphan.
+                async with mgr.engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "UPDATE public.upload_idempotency_keys "
+                            "SET expires_at = now() - interval '10 seconds' WHERE id = :id"
+                        ),
+                        {"id": res_c},
+                    )
                 st_c, _ = await wait_svc.reconcile_attempt(workspace_id=ws_id, attempt_id=res_c)
                 assert st_c == "deleted"
                 assert not storage.exists(meta_c.key)
@@ -1313,7 +1327,18 @@ def test_unkeyed_upload_durable_recovery_lifecycle(migrated_upload_db: str, tmp_
                         )
                     ).scalar_one()
                     stuck_id = stuck.id
-                    assert stuck.pending_object_key is not None
+                    assert stuck.status == "completed"
+                    assert stuck.pending_object_key is None
+                    assert stuck.response_version_id is not None
+                    ver_obj = (
+                        await s.execute(
+                            select(DatasetVersion).where(
+                                DatasetVersion.id == stuck.response_version_id
+                            )
+                        )
+                    ).scalar_one()
+                    assert ver_obj.raw_storage_key is not None
+                    assert storage.exists(StorageObjectKey.parse(ver_obj.raw_storage_key))
 
                 restarted = _build_service(
                     settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
@@ -1547,5 +1572,396 @@ def test_migration_downgrade_refuses_active_and_unresolved_rows(
             async with mgr.engine.begin() as conn:
                 await conn.execute(text("DELETE FROM public.users WHERE id = :u"), {"u": uid})
             await mgr.dispose()
+
+    _run(scenario())
+
+
+def test_heartbeat_extends_db_expires_at_and_blocks_reclaim(
+    migrated_upload_db: str, tmp_path: Path
+) -> None:
+    """Round 3 P2: heartbeat extends PostgreSQL expires_at past initial lease expiry."""
+    storage_root = tmp_path / "storage_hb"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(
+            storage_root,
+            UPLOAD_IDEMPOTENCY_STALE_SECONDS=30,
+            UPLOAD_LEASE_RENEW_INTERVAL_SECONDS=0.1,
+        )
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"hb_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+                idem_key = f"hb-ext-{uuid4().hex[:10]}"
+                chunk_sent = asyncio.Event()
+                allow_finish = asyncio.Event()
+
+                async def controlled_stream() -> AsyncIterator[bytes]:
+                    yield b"id,v\n1,start\n"
+                    chunk_sent.set()
+                    await allow_finish.wait()
+                    yield b"2,end\n"
+
+                upload_task = asyncio.create_task(
+                    svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="HBExtend"),
+                        raw_filename="hb.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=idem_key,
+                        chunks=controlled_stream(),
+                    )
+                )
+                await asyncio.wait_for(chunk_sent.wait(), timeout=5.0)
+
+                # Shorten expires_at deterministically to now + 0.4s (simulating imminent expiry).
+                short_initial = datetime.now(UTC) + timedelta(milliseconds=400)
+                async with mgr.engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "UPDATE public.upload_idempotency_keys "
+                            "SET expires_at = :exp WHERE idempotency_key = :k"
+                        ),
+                        {"exp": short_initial, "k": idem_key},
+                    )
+
+                # Wait past the shortened initial expiration while heartbeat keeps renewing.
+                await asyncio.sleep(0.55)
+                assert datetime.now(UTC) > short_initial
+                async with mgr.session_factory() as s:
+                    row = (
+                        await s.execute(
+                            select(UploadIdempotencyKey).where(
+                                UploadIdempotencyKey.idempotency_key == idem_key
+                            )
+                        )
+                    ).scalar_one()
+                    assert row.status == "in_progress"
+                    assert row.expires_at > short_initial + timedelta(seconds=10)
+
+                # Concurrent retry during renewed lease MUST return UPLOAD_IN_PROGRESS.
+                with pytest.raises(UploadInProgressError):
+                    await svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="HBExtend"),
+                        raw_filename="hb.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=idem_key,
+                        chunks=_bytes_stream(b"id,v\n1,start\n2,end\n"),
+                    )
+
+                allow_finish.set()
+                out = await asyncio.wait_for(upload_task, timeout=10.0)
+                assert out.response.version_number == 1
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
+
+    _run(scenario())
+
+
+def test_reconcile_respects_lease_expiry_and_fencing(
+    migrated_upload_db: str, tmp_path: Path
+) -> None:
+    """Round 3 P2: active attempts are protected; expired/reconciliation_required clean safely."""
+    storage_root = tmp_path / "storage_elig"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(storage_root)
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"elg_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                ws_id = ws_ctx.workspace_id
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+                restarted = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+
+                async def _seed(
+                    *,
+                    key: str | None,
+                    status: str,
+                    expires_delta: timedelta,
+                    data: bytes = b"id,v\n1,x\n",
+                ) -> tuple[UUID, UUID, StorageObjectMetadata]:
+                    obj_key = StorageObjectKey.generate()
+                    meta = storage.put_object(iter([data]), key=obj_key, content_type="text/csv")
+                    rid = uuid4()
+                    tok = uuid4()
+                    now = datetime.now(UTC)
+                    async with session_scope(mgr.session_factory) as s:
+                        s.add(
+                            UploadIdempotencyKey(
+                                id=rid,
+                                workspace_id=ws_id,
+                                user_id=u_a,
+                                idempotency_key=key,
+                                is_client_idempotent=key is not None,
+                                operation_type="create_dataset",
+                                target_dataset_id=None,
+                                pre_stream_fingerprint="1" * 64,
+                                request_fingerprint="2" * 64,
+                                reservation_token=tok,
+                                pending_object_key=meta.key.value,
+                                expected_sha256=meta.sha256,
+                                expected_size_bytes=meta.size_bytes,
+                                status=status,
+                                created_at=now,
+                                updated_at=now,
+                                expires_at=now + expires_delta,
+                            )
+                        )
+                        await s.commit()
+                    return rid, tok, meta
+
+                # 1. Active unkeyed attempt: MUST return "active" & preserve object + pending key.
+                r1, _t1, m1 = await _seed(
+                    key=None, status="in_progress", expires_delta=timedelta(minutes=5)
+                )
+                st1, resp1 = await svc.reconcile_attempt(workspace_id=ws_id, attempt_id=r1)
+                assert (st1, resp1) == ("active", None)
+                assert storage.exists(m1.key)
+                async with mgr.session_factory() as s:
+                    row1 = (
+                        await s.execute(
+                            select(UploadIdempotencyKey).where(UploadIdempotencyKey.id == r1)
+                        )
+                    ).scalar_one()
+                    assert row1.pending_object_key == m1.key.value
+
+                # 2. Active keyed attempt: same protection.
+                k2 = f"act-k-{uuid4().hex[:10]}"
+                _r2, _t2, m2 = await _seed(
+                    key=k2, status="in_progress", expires_delta=timedelta(minutes=5)
+                )
+                st2, resp2 = await svc.reconcile_reservation(
+                    workspace_id=ws_id, user_id=u_a, idempotency_key=k2
+                )
+                assert (st2, resp2) == ("active", None)
+                assert storage.exists(m2.key)
+
+                # 3. Fencing token mismatch: stale owner MUST NOT touch row or object.
+                st_f, resp_f = await svc.reconcile_attempt(
+                    workspace_id=ws_id, attempt_id=r1, expected_reservation_token=uuid4()
+                )
+                assert (st_f, resp_f) == ("fencing_mismatch", None)
+                assert storage.exists(m1.key)
+
+                # 4. Expired unkeyed orphan: safely deleted by restarted service.
+                r4, _t4, m4 = await _seed(
+                    key=None, status="in_progress", expires_delta=timedelta(seconds=-30)
+                )
+                st4, _ = await restarted.reconcile_attempt(workspace_id=ws_id, attempt_id=r4)
+                assert st4 == "deleted"
+                assert not storage.exists(m4.key)
+
+                # 5. Expired keyed orphan: safely deleted by restarted service.
+                k5 = f"exp-k-{uuid4().hex[:10]}"
+                _r5, _t5, m5 = await _seed(
+                    key=k5, status="in_progress", expires_delta=timedelta(seconds=-30)
+                )
+                st5, _ = await restarted.reconcile_reservation(
+                    workspace_id=ws_id, user_id=u_a, idempotency_key=k5
+                )
+                assert st5 == "deleted"
+                assert not storage.exists(m5.key)
+
+                # 6. reconciliation_required with no DatasetVersion: eligible for cleanup.
+                r6, _t6, m6 = await _seed(
+                    key=None,
+                    status="reconciliation_required",
+                    expires_delta=timedelta(minutes=5),
+                )
+                st6, _ = await restarted.reconcile_attempt(workspace_id=ws_id, attempt_id=r6)
+                assert st6 == "deleted"
+                assert not storage.exists(m6.key)
+
+                # 7. Active attempt that HAS a committed DatasetVersion: preserved & completed!
+                r7, _t7, m7 = await _seed(
+                    key=None, status="in_progress", expires_delta=timedelta(minutes=5)
+                )
+                async with session_scope(mgr.session_factory) as s:
+                    ds = Dataset(
+                        workspace_id=ws_id, created_by=u_a, name="RecCom", tags=[], status="active"
+                    )
+                    s.add(ds)
+                    await s.flush()
+                    ver = DatasetVersion(
+                        dataset_id=ds.id,
+                        workspace_id=ws_id,
+                        version_number=1,
+                        original_filename="rc.csv",
+                        file_format="csv",
+                        raw_storage_key=m7.key.value,
+                        file_size_bytes=m7.size_bytes,
+                        sha256=m7.sha256,
+                        status="uploaded",
+                    )
+                    s.add(ver)
+                    await s.commit()
+                    ver_id = ver.id
+                st7, resp7 = await restarted.reconcile_attempt(workspace_id=ws_id, attempt_id=r7)
+                assert st7 == "committed"
+                assert resp7 is not None and resp7.dataset_version_id == ver_id
+                assert storage.exists(m7.key)
+                async with mgr.session_factory() as s:
+                    row7 = (
+                        await s.execute(
+                            select(UploadIdempotencyKey).where(UploadIdempotencyKey.id == r7)
+                        )
+                    ).scalar_one()
+                    assert row7.status == "completed"
+                    assert row7.pending_object_key is None
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
+
+    _run(scenario())
+
+
+def test_migration_downgrade_with_real_completed_uploads(
+    migrated_upload_db: str, tmp_path: Path
+) -> None:
+    """Round 3 P2: test 0010/0009 downgrade against real production-created completed rows."""
+    storage_root = tmp_path / "storage_migreal"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(storage_root)
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        cfg = _alembic_cfg(migrated_upload_db)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"mreal_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+
+                # 1. Real completed KEYED upload clears pending_object_key and preserves blob ref.
+                keyed_key = f"mig-key-{uuid4().hex[:10]}"
+                keyed_data = b"id,v\n1,keyed\n"
+                out_k = await svc.upload_new_dataset(
+                    workspace_context=ws_ctx,
+                    dataset_input=DatasetCreateInput(name="MigKeyed"),
+                    raw_filename="mk.csv",
+                    raw_content_type="text/csv",
+                    raw_idempotency_key=keyed_key,
+                    chunks=_bytes_stream(keyed_data),
+                )
+                async with mgr.session_factory() as s:
+                    k_row = (
+                        await s.execute(
+                            select(UploadIdempotencyKey).where(
+                                UploadIdempotencyKey.idempotency_key == keyed_key
+                            )
+                        )
+                    ).scalar_one()
+                    assert k_row.status == "completed"
+                    assert k_row.pending_object_key is None
+                    assert k_row.request_fingerprint is not None
+                    k_ver = (
+                        await s.execute(
+                            select(DatasetVersion).where(
+                                DatasetVersion.id == out_k.response.dataset_version_id
+                            )
+                        )
+                    ).scalar_one()
+                    assert k_ver.raw_storage_key is not None
+                    k_blob_key = StorageObjectKey.parse(k_ver.raw_storage_key)
+
+                # Downgrade 0010 -> 0009 -> 0008 MUST succeed cleanly on real completed keyed row!
+                await asyncio.to_thread(command.downgrade, cfg, "0009_harden_upload_idempotency")
+                await asyncio.to_thread(command.downgrade, cfg, "0008_create_upload_idempotency")
+                await asyncio.to_thread(command.upgrade, cfg, "head")
+                assert storage.exists(k_blob_key)
+
+                # Replay still works after downgrade/upgrade round-trip!
+                replay_k = await svc.upload_new_dataset(
+                    workspace_context=ws_ctx,
+                    dataset_input=DatasetCreateInput(name="MigKeyed"),
+                    raw_filename="mk.csv",
+                    raw_content_type="text/csv",
+                    raw_idempotency_key=keyed_key,
+                    chunks=_bytes_stream(keyed_data),
+                )
+                assert replay_k.replayed is True
+                assert replay_k.response.dataset_version_id == out_k.response.dataset_version_id
+
+                # 2. Real completed UNKEYED upload intentionally blocks 0010 -> 0009 downgrade
+                #    because idempotency_key IS NULL cannot be represented in 0009!
+                out_u = await svc.upload_new_dataset(
+                    workspace_context=ws_ctx,
+                    dataset_input=DatasetCreateInput(name="MigUnkeyed"),
+                    raw_filename="mu.csv",
+                    raw_content_type="text/csv",
+                    raw_idempotency_key=None,
+                    chunks=_bytes_stream(b"id,v\n1,unkeyed\n"),
+                )
+                with pytest.raises(RuntimeError, match="Refusing to downgrade 0010"):
+                    await asyncio.to_thread(
+                        command.downgrade, cfg, "0009_harden_upload_idempotency"
+                    )
+
+                # Verify unkeyed version and storage blob remain intact after refused downgrade.
+                async with mgr.session_factory() as s:
+                    u_ver = (
+                        await s.execute(
+                            select(DatasetVersion).where(
+                                DatasetVersion.id == out_u.response.dataset_version_id
+                            )
+                        )
+                    ).scalar_one()
+                    assert u_ver.raw_storage_key is not None
+                    assert storage.exists(StorageObjectKey.parse(u_ver.raw_storage_key))
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
 
     _run(scenario())

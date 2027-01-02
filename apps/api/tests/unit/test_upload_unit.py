@@ -167,3 +167,42 @@ def test_idempotency_key_and_fingerprint() -> None:
     )
     assert len(fp1) == 64
     assert fp1 != fp2
+
+
+def test_lease_renewal_cross_field_validation() -> None:
+    """Round 3 P2: reject renewal intervals that cannot fire safely before TTL expiry."""
+    from pydantic import ValidationError
+
+    from autonomous_data_analyst.bootstrap.config import AppEnv, Settings
+
+    # TTL=30s with renewal interval=300s MUST be rejected.
+    with pytest.raises(ValidationError, match="UPLOAD_LEASE_RENEW_INTERVAL_SECONDS"):
+        Settings(
+            _env_file=None,
+            APP_ENV=AppEnv.TEST,
+            UPLOAD_IDEMPOTENCY_STALE_SECONDS=30,
+            UPLOAD_LEASE_RENEW_INTERVAL_SECONDS=300.0,
+        )
+
+    # TTL=30s with renewal interval=16s (> TTL/2) MUST be rejected.
+    with pytest.raises(ValidationError, match="UPLOAD_LEASE_RENEW_INTERVAL_SECONDS"):
+        Settings(
+            _env_file=None,
+            APP_ENV=AppEnv.TEST,
+            UPLOAD_IDEMPOTENCY_STALE_SECONDS=30,
+            UPLOAD_LEASE_RENEW_INTERVAL_SECONDS=16.0,
+        )
+
+    # Valid minimum TTL=30s with safe renewal interval=15s (<= TTL/2) MUST be accepted.
+    ok = Settings(
+        _env_file=None,
+        APP_ENV=AppEnv.TEST,
+        UPLOAD_IDEMPOTENCY_STALE_SECONDS=30,
+        UPLOAD_LEASE_RENEW_INTERVAL_SECONDS=15.0,
+    )
+    assert ok.upload_idempotency_stale_seconds == 30
+    assert ok.upload_lease_renew_interval_seconds == 15.0
+
+    # Safe default None remains accepted.
+    default_s = Settings(_env_file=None, APP_ENV=AppEnv.TEST)
+    assert default_s.upload_lease_renew_interval_seconds is None

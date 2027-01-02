@@ -457,6 +457,15 @@ class Settings(BaseSettings):
             raise ValueError(
                 "REFRESH_TOKEN_IDLE_TTL_SECONDS must not exceed REFRESH_TOKEN_ABSOLUTE_TTL_SECONDS."
             )
+        if (
+            self.upload_lease_renew_interval_seconds is not None
+            and self.upload_lease_renew_interval_seconds
+            > self.upload_idempotency_stale_seconds / 2.0
+        ):
+            raise ValueError(
+                "UPLOAD_LEASE_RENEW_INTERVAL_SECONDS must be at most half of "
+                "UPLOAD_IDEMPOTENCY_STALE_SECONDS so active leases renew safely before expiry."
+            )
         if self.auth_password_min_length > self.auth_password_max_length:
             raise ValueError("AUTH_PASSWORD_MIN_LENGTH must not exceed AUTH_PASSWORD_MAX_LENGTH.")
         if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:

@@ -368,10 +368,12 @@ class DatasetUploadService:
         return float(self._settings.upload_idempotency_stale_seconds)
 
     def _lease_renew_interval_seconds(self) -> float:
+        ttl = self._lease_ttl_seconds()
+        safe_max = max(0.05, ttl / 2.0)
         configured = self._settings.upload_lease_renew_interval_seconds
         if configured is not None:
-            return configured
-        return max(0.05, self._lease_ttl_seconds() / 3.0)
+            return min(configured, safe_max)
+        return max(0.05, ttl / 3.0)
 
     async def _check_rate_limit(self, workspace_id: UUID) -> None:
         allowed = await self._rate_limiter.check_and_increment(
@@ -618,34 +620,99 @@ class DatasetUploadService:
         *,
         workspace_id: UUID,
         user_id: UUID,
+        expected_reservation_token: UUID | None = None,
     ) -> tuple[str, UploadResponse | None]:
+        """Reconcile a locked attempt record according to explicit state eligibility.
+
+        States:
+        - ``completed``: returns stored response without mutating or deleting anything.
+        - Active ``in_progress`` (``expires_at > now``): if a committed ``DatasetVersion``
+          already references ``pending_object_key``, preserves it and finalizes
+          ``completed``; otherwise returns ``("active", None)`` WITHOUT deleting the
+          object or clearing ``pending_object_key``.
+        - Expired ``in_progress`` (``expires_at <= now``) / ``reconciliation_required`` /
+          ``failed``: checks ``DatasetVersion`` first (preserving committed objects),
+          then safely removes confirmed orphan blobs.
+        """
+        if (
+            expected_reservation_token is not None
+            and rec.reservation_token != expected_reservation_token
+        ):
+            await session.rollback()
+            return "fencing_mismatch", None
+
         if rec.status == "completed" and rec.response_payload is not None:
             resp = UploadResponse.model_validate(rec.response_payload)
             await session.commit()
             return "committed", resp
 
         pending_key = rec.pending_object_key
+        now = datetime.now(UTC)
+
+        # Always check for a committed DatasetVersion FIRST so committed objects
+        # can never be deleted by reconciliation.
+        if pending_key:
+            committed = await self._find_committed_version_by_key(
+                session,
+                workspace_id=workspace_id,
+                object_key=pending_key,
+            )
+            if committed is not None:
+                sha_mismatch = (
+                    rec.expected_sha256 is not None and committed.sha256 != rec.expected_sha256
+                )
+                size_mismatch = (
+                    rec.expected_size_bytes is not None
+                    and committed.file_size_bytes != rec.expected_size_bytes
+                )
+                if sha_mismatch or size_mismatch:
+                    logger.error(
+                        "Reconciliation detected committed version integrity mismatch; "
+                        "preserving storage object",
+                        extra={
+                            "event": "upload_reconcile_integrity_mismatch",
+                            "workspace_id": str(workspace_id),
+                            "reservation_id": str(rec.id),
+                            "dataset_version_id": str(committed.id),
+                            "trace_id": get_trace_id(),
+                        },
+                    )
+                    await session.rollback()
+                    return "integrity_mismatch", None
+                resp = self._version_to_response(committed)
+                await self._idempotency.mark_completed(
+                    session,
+                    rec,
+                    dataset_id=committed.dataset_id,
+                    version_id=committed.id,
+                    response_payload=resp.model_dump(mode="json"),
+                    now=now,
+                )
+                await session.commit()
+                return "committed", resp
+
+        # Active in-progress lease: NEVER delete object or clear pending_object_key!
+        if rec.status == "in_progress" and rec.expires_at > now:
+            await session.rollback()
+            return "active", None
+
+        # Eligible states only: expired in_progress, reconciliation_required, or failed.
         if not pending_key:
+            if rec.status in {"in_progress", "reconciliation_required"}:
+                err_code = (
+                    "RECOVERED_EXPIRED_NO_OBJECT"
+                    if rec.status == "in_progress"
+                    else "RECOVERED_NO_OBJECT"
+                )
+                await self._idempotency.mark_failed(
+                    session,
+                    rec,
+                    error_code=err_code,
+                    clear_pending_object_key=True,
+                    now=now,
+                )
             await session.commit()
             return "clean", None
-
-        committed = await self._find_committed_version_by_key(
-            session,
-            workspace_id=workspace_id,
-            object_key=pending_key,
-        )
-        if committed is not None:
-            resp = self._version_to_response(committed)
-            await self._idempotency.mark_completed(
-                session,
-                rec,
-                dataset_id=committed.dataset_id,
-                version_id=committed.id,
-                response_payload=resp.model_dump(mode="json"),
-                now=datetime.now(UTC),
-            )
-            await session.commit()
-            return "committed", resp
 
         deleted = await self._compensate_delete(
             object_key=StorageObjectKey.parse(pending_key),
@@ -653,7 +720,6 @@ class DatasetUploadService:
             user_id=user_id,
             reason="idempotency_recovery_orphan",
         )
-        now = datetime.now(UTC)
         if deleted:
             await self._idempotency.mark_failed(
                 session,
@@ -680,6 +746,7 @@ class DatasetUploadService:
         workspace_id: UUID,
         user_id: UUID,
         idempotency_key: str,
+        expected_reservation_token: UUID | None = None,
     ) -> tuple[str, UploadResponse | None]:
         """Reconcile a keyed idempotency reservation safely with ``FOR UPDATE``."""
         async with self._session_factory() as session:
@@ -694,7 +761,11 @@ class DatasetUploadService:
                 await session.rollback()
                 return "missing", None
             return await self._reconcile_locked_record(
-                session, rec, workspace_id=workspace_id, user_id=user_id
+                session,
+                rec,
+                workspace_id=workspace_id,
+                user_id=user_id,
+                expected_reservation_token=expected_reservation_token,
             )
 
     async def reconcile_attempt(
@@ -702,6 +773,7 @@ class DatasetUploadService:
         *,
         workspace_id: UUID,
         attempt_id: UUID,
+        expected_reservation_token: UUID | None = None,
     ) -> tuple[str, UploadResponse | None]:
         """Reconcile ANY durable upload attempt (keyed or unkeyed) by internal attempt ID."""
         async with self._session_factory() as session:
@@ -715,7 +787,11 @@ class DatasetUploadService:
                 await session.rollback()
                 return "missing", None
             return await self._reconcile_locked_record(
-                session, rec, workspace_id=workspace_id, user_id=rec.user_id
+                session,
+                rec,
+                workspace_id=workspace_id,
+                user_id=rec.user_id,
+                expected_reservation_token=expected_reservation_token,
             )
 
     async def _create_unkeyed_attempt(

@@ -342,6 +342,10 @@ class UploadIdempotencyRepository:
         record.response_payload = response_payload
         if request_fingerprint is not None:
             record.request_fingerprint = request_fingerprint
+        # DatasetVersion.raw_storage_key now permanently owns the object reference.
+        # Clearing pending_object_key atomically in the registration/completion TX
+        # keeps unresolved recovery rows strictly distinct from completed uploads.
+        record.pending_object_key = None
         record.last_error_code = None
         record.updated_at = now
         await session.flush()
