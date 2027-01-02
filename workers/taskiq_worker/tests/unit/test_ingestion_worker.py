@@ -1034,15 +1034,40 @@ def test_c10_background_thread_cancellation_lifecycle(
     asyncio.run(_run_c10b())
 
     # ------------------------------------------------------------------
-    # C10-C: Write failure (OSError) during active background operation
+    # C10-C: OSError during active background I/O while parent is cancelled
     # ------------------------------------------------------------------
     async def _run_c10c() -> None:
-        fail_codes: list[str] = []
+        import gc
+
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        thread_done = threading.Event()
+        events_lock = threading.Lock()
+        events: list[str] = []
+        captured_path: list[Path] = []
+        writer_ref: list[Any] = []
+        loop_errors: list[dict[str, Any]] = []
+        expected_msg = "simulated disk write failure during cancellation"
+
+        def _record(step: str) -> None:
+            with events_lock:
+                events.append(step)
 
         def _failing_csv(_raw_p: Path, pq_file: ManagedTempFile, _lim: Any, _opt: Any) -> Any:
-            with pq_file.open_writer() as w:
-                w.write(b"partial")
-            raise OSError("simulated disk write failure")
+            captured_path.append(pq_file.path)
+            try:
+                with pq_file.open_writer() as w:
+                    writer_ref.append(w)
+                    w.write(b"partial")
+                    w.flush()
+                    _record("active")
+                    entered_write.set()
+                    assert release_write.wait(timeout=10.0), "test watchdog fired"
+                    _record("oserror_raised")
+                    raise OSError(expected_msg)
+            finally:
+                _record("thread_completed")
+                thread_done.set()
 
         monkeypatch.setattr(runner_mod, "_run_csv_sync", _failing_csv)
         store = WorkerTempStore(base_dir=str(tmp_path / "c10c"), max_total_bytes=64 * 1024)
@@ -1051,20 +1076,80 @@ def test_c10_background_thread_cancellation_lifecycle(
                 base_url="http://api.internal",
                 active_key_id="k1",
                 active_key="worker-secret-over-32-bytes-long-12345",
-                transport=httpx.MockTransport(_make_handler(fail_codes=fail_codes)),
+                transport=httpx.MockTransport(_make_handler()),
             ),
             temp_store=store,
             worker_id="w-c10c",
             processing_timeout_seconds=30,
             heartbeat_interval_seconds=15,
+            bg_io_escalation_seconds=0.05,
         )
-        out = await runner.run(env)
-        assert out.status == "retry_scheduled"
-        assert fail_codes == ["API_UNAVAILABLE"]
-        assert runner.active_background_operations == ()
+
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        try:
+            task = asyncio.create_task(runner.run(env))
+            # Stage A: deterministically wait until background thread is inside write().
+            assert await asyncio.to_thread(entered_write.wait, 10.0)
+
+            # Stage B: cancel parent task while thread is actively blocked.
+            task.cancel()
+            _record("cancel_requested")
+            deadline = time.monotonic() + 5.0
+            while not any(op.cleanup_pending for op in runner.active_background_operations):
+                assert time.monotonic() < deadline, "cleanup_pending was not entered"
+                await asyncio.sleep(0)
+
+            # Stage C: verify resource ownership while thread is STILL blocked.
+            assert not thread_done.is_set()
+            assert not task.done()
+            assert captured_path[0].exists()
+            assert not writer_ref[0].closed
+            assert store.active_reservation_count == 1
+            assert store.reserved_bytes > 0
+            assert len(runner.active_background_operations) == 1
+            tracked_op = runner.active_background_operations[0]
+            assert tracked_op.cancel_requested is True
+            assert tracked_op.cleanup_pending is True
+            _record("resources_retained")
+
+            # Stage D: release thread so it raises OSError AFTER cancellation.
+            release_write.set()
+
+            # Stage E: await parent task and verify cancellation + exception retrieval.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=10.0)
+            _record("resources_released")
+
+            # Force GC so any unretrieved Task exception warning fires on the loop.
+            del task
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(prev_handler)
+
+        assert thread_done.is_set()
+        assert tracked_op.completed is True
+        assert tracked_op.cleanup_pending is False
+        assert tracked_op.task.done() is True
+        assert isinstance(tracked_op.failed_with, OSError)
+        assert str(tracked_op.failed_with) == expected_msg
+        assert loop_errors == [], f"Unexpected loop exceptions: {loop_errors}"
+        assert events == [
+            "active",
+            "cancel_requested",
+            "resources_retained",
+            "oserror_raised",
+            "thread_completed",
+            "resources_released",
+        ]
+        assert writer_ref[0].closed is True
+        assert not captured_path[0].exists()
         assert store.reserved_bytes == 0
         assert store.written_bytes == 0
         assert store.active_reservation_count == 0
+        assert runner.active_background_operations == ()
         assert list(store.root.iterdir()) == []
 
     asyncio.run(_run_c10c())
