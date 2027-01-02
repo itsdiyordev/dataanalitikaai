@@ -509,3 +509,127 @@ def test_lost_lease_fencing_and_active_batch_lease_renewal() -> None:
             await mgr_b.dispose()
 
     _run(scenario())
+
+
+def test_heartbeat_real_stolen_lease_still_halts_batch() -> None:
+    """Confirm lease fencing stays intact: a real stolen lease stops subsequent batch updates."""
+    assert TEST_DATABASE_URL is not None and TEST_REDIS_URL is not None
+    q, g, _ = _ns()
+
+    async def scenario() -> None:
+        settings = _settings(
+            TEST_DATABASE_URL,
+            TEST_REDIS_URL,
+            q,
+            g,
+            lease_seconds=1.5,
+            renewal_seconds=0.1,
+            statement_timeout_ms=1000,
+        )
+        mgr_a = DispatcherDatabaseManager.from_settings(settings)
+        mgr_b = DispatcherDatabaseManager.from_settings(settings)
+        repo_a = OutboxClaimRepository(mgr_a.session_factory, settings)
+        repo_b = OutboxClaimRepository(mgr_b.session_factory, settings)
+        try:
+            await _truncate(mgr_a)
+            ids = [await _insert_outbox(mgr_a, payload={"i": i}) for i in range(2)]
+            publish_calls = 0
+
+            class StealingFakePublisher:
+                async def publish(self, event: Any) -> PublishOutcome:
+                    nonlocal publish_calls
+                    publish_calls += 1
+                    if publish_calls == 1:
+                        # Force expiry and real takeover of the second row while event 1 publishes.
+                        async with mgr_b.engine.begin() as conn:
+                            await conn.execute(
+                                text(
+                                    "UPDATE public.outbox_events "
+                                    "SET lease_expires_at = clock_timestamp() "
+                                    "- interval '2 seconds' "
+                                    "WHERE id = :id"
+                                ),
+                                {"id": ids[1]},
+                            )
+                        stolen = await repo_b.claim_batch(batch_size=1)
+                        assert len(stolen) == 1
+                        # Give heartbeat time to observe the stolen lease.
+                        await asyncio.sleep(0.25)
+                    return PublishOutcome(status=PublishStatus.PUBLISHED, transport_task_id="t")
+
+            runner = OutboxDispatcherRunner(repo_a, StealingFakePublisher(), settings)  # type: ignore[arg-type]
+            await runner.process_one_batch()
+            # Stale owner A must stop before publishing the stolen second event.
+            assert publish_calls == 1
+            async with mgr_a.engine.connect() as conn:
+                pub_count = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE id = ANY(:ids) AND published_at IS NOT NULL"
+                        ),
+                        {"ids": ids},
+                    )
+                ).scalar_one()
+                assert pub_count == 0
+        finally:
+            await _truncate(mgr_a)
+            await mgr_a.dispose()
+            await mgr_b.dispose()
+
+    _run(scenario())
+
+
+def test_heartbeat_no_false_positive_when_tick_races_mark_published() -> None:
+    """Deterministically interleave mark_published with heartbeat; zero false lease_lost."""
+    assert TEST_DATABASE_URL is not None and TEST_REDIS_URL is not None
+    q, g, _ = _ns()
+
+    async def scenario() -> None:
+        settings = _settings(
+            TEST_DATABASE_URL,
+            TEST_REDIS_URL,
+            q,
+            g,
+            lease_seconds=2.0,
+            renewal_seconds=0.05,
+            statement_timeout_ms=1000,
+        )
+        mgr = DispatcherDatabaseManager.from_settings(settings)
+        repo = OutboxClaimRepository(mgr.session_factory, settings)
+        try:
+            await _truncate(mgr)
+            ids = [await _insert_outbox(mgr, payload={"i": i}) for i in range(3)]
+            orig_mark = repo.mark_published
+            first_mark_entered = asyncio.Event()
+
+            async def delayed_mark(*args: Any, **kwargs: Any) -> Any:
+                first_mark_entered.set()
+                await asyncio.sleep(0.15)  # spans 3 heartbeat intervals while finalizing
+                return await orig_mark(*args, **kwargs)
+
+            repo.mark_published = delayed_mark  # type: ignore[method-assign]
+
+            class FastFakePublisher:
+                async def publish(self, _event: Any) -> PublishOutcome:
+                    return PublishOutcome(status=PublishStatus.PUBLISHED, transport_task_id="t")
+
+            runner = OutboxDispatcherRunner(repo, FastFakePublisher(), settings)  # type: ignore[arg-type]
+            await runner.process_one_batch()
+            assert first_mark_entered.is_set()
+            async with mgr.engine.connect() as conn:
+                pub_count = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM public.outbox_events "
+                            "WHERE id = ANY(:ids) AND published_at IS NOT NULL"
+                        ),
+                        {"ids": ids},
+                    )
+                ).scalar_one()
+                assert pub_count == 3
+        finally:
+            await _truncate(mgr)
+            await mgr.dispose()
+
+    _run(scenario())

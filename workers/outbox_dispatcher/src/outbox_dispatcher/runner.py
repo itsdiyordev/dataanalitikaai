@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from uuid import UUID
 
@@ -33,7 +34,14 @@ class OutboxDispatcherRunner:
         self._stop_event.set()
 
     async def process_one_batch(self) -> int:
-        """Claim and process a single batch with an active lease-renewal heartbeat."""
+        """Claim and process a single batch with an active lease-renewal heartbeat.
+
+        ``state_lock`` serializes PostgreSQL finalization (``mark_published`` /
+        ``release_for_retry`` + removing the ID from ``remaining_ids``) against
+        ``heartbeat_loop``'s ``renew_lease`` call, preventing false ``lease_lost``
+        triggers when a heartbeat tick coincides with completing an event. Slow
+        network publishes execute strictly OUTSIDE ``state_lock``.
+        """
         claimed = await self._repository.claim_batch()
         if not claimed:
             return 0
@@ -42,6 +50,7 @@ class OutboxDispatcherRunner:
         remaining_ids: set[UUID] = {evt.id for evt in claimed}
         lease_lost = False
         heartbeat_stop = asyncio.Event()
+        state_lock = asyncio.Lock()
 
         async def heartbeat_loop() -> None:
             nonlocal lease_lost
@@ -52,70 +61,110 @@ class OutboxDispatcherRunner:
                     return
                 except TimeoutError:
                     pass
-                active_ids = list(remaining_ids)
-                if not active_ids:
-                    return
-                try:
-                    renewed = await self._repository.renew_lease(
-                        event_ids=active_ids,
-                        lease_token=lease_token,
-                    )
-                    if renewed < len(active_ids):
-                        lease_lost = True
-                        logger.warning(
-                            "Heartbeat renewed fewer leases than expected; stopping batch updates",
-                            extra={
-                                "event": "outbox_event_lease_lost",
-                                "expected_count": len(active_ids),
-                                "renewed_count": renewed,
-                            },
-                        )
+                async with state_lock:
+                    if heartbeat_stop.is_set() or lease_lost:
                         return
-                except DispatcherError:
-                    lease_lost = True
-                    return
+                    active_ids = list(remaining_ids)
+                    if not active_ids:
+                        return
+                    try:
+                        renewed = await self._repository.renew_lease(
+                            event_ids=active_ids,
+                            lease_token=lease_token,
+                        )
+                        if renewed < len(active_ids):
+                            lease_lost = True
+                            logger.warning(
+                                "Heartbeat renewed fewer leases than expected; "
+                                "stopping batch updates",
+                                extra={
+                                    "event": "outbox_event_lease_lost",
+                                    "expected_count": len(active_ids),
+                                    "renewed_count": renewed,
+                                },
+                            )
+                            return
+                    except DispatcherError:
+                        lease_lost = True
+                        return
+
+        def _is_lease_lost() -> bool:
+            return lease_lost
 
         hb_task = asyncio.create_task(heartbeat_loop())
         try:
             for event in claimed:
                 if lease_lost:
                     break
-                await self._dispatch_single_event(event)
-                remaining_ids.discard(event.id)
+                still_owned = await self._dispatch_single_event(
+                    event,
+                    state_lock=state_lock,
+                    remaining_ids=remaining_ids,
+                    is_lease_lost=_is_lease_lost,
+                )
+                if not still_owned:
+                    lease_lost = True
+                    break
         finally:
             heartbeat_stop.set()
             with suppress(asyncio.CancelledError):
                 await hb_task
         return len(claimed)
 
-    async def _dispatch_single_event(self, event: ClaimedOutboxEvent) -> None:
-        """Strictly enforce ``Redis publish -> PostgreSQL mark_published`` ordering."""
+    async def _dispatch_single_event(
+        self,
+        event: ClaimedOutboxEvent,
+        *,
+        state_lock: asyncio.Lock | None = None,
+        remaining_ids: set[UUID] | None = None,
+        is_lease_lost: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Strictly enforce ``Redis publish -> PostgreSQL mark_published`` ordering.
+
+        Returns ``False`` only when a ``LostLeaseError`` proves the batch lease was lost.
+        """
         outcome = await self._publisher.publish(event)
-        if outcome.status is PublishStatus.PUBLISHED:
+        lock = state_lock if state_lock is not None else asyncio.Lock()
+
+        async with lock:
+            if is_lease_lost is not None and is_lease_lost():
+                return False
+            if outcome.status is PublishStatus.PUBLISHED:
+                try:
+                    await self._repository.mark_published(
+                        event_id=event.id,
+                        lease_token=event.lease_owner,
+                        event_type=event.event_type,
+                        correlation_id=event.correlation_id,
+                        attempt_count=event.attempt_count,
+                    )
+                except LostLeaseError:
+                    # Redis accepted the message, but lease was lost before mark_published.
+                    # Event stays unpublished and may be republished later (at-least-once).
+                    return False
+                except DispatcherError:
+                    return True
+                if remaining_ids is not None:
+                    remaining_ids.discard(event.id)
+                return True
+
+            error_code = outcome.error_code or "UNKNOWN_DISPATCH_ERROR"
             try:
-                await self._repository.mark_published(
+                await self._repository.release_for_retry(
                     event_id=event.id,
                     lease_token=event.lease_owner,
+                    attempt_count=event.attempt_count,
+                    error_code=error_code,
                     event_type=event.event_type,
                     correlation_id=event.correlation_id,
-                    attempt_count=event.attempt_count,
                 )
-            except (LostLeaseError, DispatcherError):
-                # Redis accepted the message, but PostgreSQL update failed or lease was lost.
-                # Event stays unpublished and may be republished later (expected at-least-once).
-                return
-            return
-
-        error_code = outcome.error_code or "UNKNOWN_DISPATCH_ERROR"
-        with suppress(LostLeaseError, DispatcherError):
-            await self._repository.release_for_retry(
-                event_id=event.id,
-                lease_token=event.lease_owner,
-                attempt_count=event.attempt_count,
-                error_code=error_code,
-                event_type=event.event_type,
-                correlation_id=event.correlation_id,
-            )
+            except LostLeaseError:
+                return False
+            except DispatcherError:
+                return True
+            if remaining_ids is not None:
+                remaining_ids.discard(event.id)
+            return True
 
     async def run_forever(self) -> None:
         """Poll continuously until ``request_stop()`` is called; survive transient errors."""
