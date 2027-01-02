@@ -6,6 +6,24 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.2]` — 2027-01-02 (TASK 2.2 — Secure Dataset Upload API)
+
+> *Реализован безопасный потоковый Upload API для **CSV** и **Apache Parquet** с долговечной идемпотентностью (`0008_create_upload_idempotency`), проверкой сигнатур и компенсирующим удалением объектов хранилища. XLSX исключён (`OD-008` остаётся `OPEN`).*
+
+### Добавлено (Added)
+- **API (`modules/datasets/router.py`):** `POST /api/v1/datasets/uploads` и `POST /api/v1/datasets/{dataset_id}/versions/uploads` (`multipart/form-data`, `require_workspace_owner`, ранний `Content-Length` pre-check, безопасный `UploadEnvelope` без `raw_storage_key` и путей ФС).
+- **Потоковая загрузка и валидация (`upload_service.py`, `upload_validation.py`):** ограниченный `queue.Queue(maxsize=4)` в `StorageBackend.put_object()`, инкрементальный SHA-256, проверка имени файла, MIME allowlist, префиксная проверка CSV и `PAR1` header/footer проверка Parquet до атомарной публикации `os.link()`, компенсирующее удаление при сбоях БД/конфликтах идемпотентности.
+- **Миграция Alembic `0008_create_upload_idempotency`:** таблица `upload_idempotency_keys` (`UNIQUE(workspace_id, user_id, idempotency_key)`, `expires_at` для восстановления после сбоя).
+- **Зависимость:** `python-multipart==0.0.37` (для FastAPI `multipart/form-data`).
+- **Настройки (`bootstrap/config.py`):** `UPLOAD_MULTIPART_OVERHEAD_BYTES`, `UPLOAD_RATE_LIMIT_WINDOW_SECONDS`, `UPLOAD_RATE_LIMIT_PER_WORKSPACE`, `UPLOAD_IDEMPOTENCY_STALE_SECONDS`, `UPLOAD_MAX_CONCURRENT_PER_WORKSPACE`.
+- **Тесты:** `tests/unit/test_upload_unit.py` и `tests/integration/test_upload_integration.py` (PG 18.7 + Redis 8.12.2 + `LocalFilesystemStorageBackend`).
+- **Документация:** [45_SECURE_UPLOAD_API_IMPLEMENTATION.md](./45_SECURE_UPLOAD_API_IMPLEMENTATION.md), обновлены `README.md` и `docs/13_CHANGELOG.md`.
+
+### Вне области
+- Парсинг CSV/Parquet, XLSX (`OD-008` `OPEN`), Profiling, Data Quality, Taskiq ingest, production DuckDB (`SEC-028`), Dataset Management list/search/preview/delete API, ECharts, Frontend UI, LLM/AI.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.1 remediation]` — 2027-01-02 (TASK 2.1 — Independent Review Remediation)
 
 > *Усиление контракта неизменяемости версий датасетов, блокировок `FOR UPDATE`, проверки обязательных метаданных `READY` и регрессионных тестов транзакций (без изменений миграции `0007` и без начала TASK 2.2).*

@@ -168,7 +168,7 @@ def test_migration_0004_backfill_downgrade_reupgrade_and_constraints(migrated_ws
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0007_create_dataset_registry"
+                    assert rev == "0008_create_upload_idempotency"
 
                     ws_rows = (
                         (
@@ -864,7 +864,7 @@ def test_composite_owner_fk_rejects_mismatched_owner_and_preserves_cascades(
                     rev = await conn.run_sync(
                         lambda c: MigrationContext.configure(c).get_current_revision()
                     )
-                    assert rev == "0007_create_dataset_registry"
+                    assert rev == "0008_create_upload_idempotency"
                     assert (
                         await conn.execute(text("SELECT count(*) FROM public.workspaces"))
                     ).scalar_one() == 1

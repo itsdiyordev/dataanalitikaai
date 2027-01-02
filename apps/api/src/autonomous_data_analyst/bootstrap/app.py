@@ -18,6 +18,8 @@ from autonomous_data_analyst.infrastructure.redis.client import RedisManager
 from autonomous_data_analyst.infrastructure.storage import create_storage_backend
 from autonomous_data_analyst.modules.audit.repository import AuditRepository
 from autonomous_data_analyst.modules.audit.service import AuditService
+from autonomous_data_analyst.modules.datasets.router import router as datasets_router
+from autonomous_data_analyst.modules.datasets.upload_service import WorkspaceUploadConcurrencyGuard
 from autonomous_data_analyst.modules.identity import router as auth_router
 from autonomous_data_analyst.modules.identity.passwords import Argon2idPasswordHasher
 from autonomous_data_analyst.modules.identity.tokens import JWTService
@@ -39,6 +41,7 @@ def register_api_routers(app: FastAPI) -> None:
     api_v1_router = APIRouter(prefix=API_V1_PREFIX)
     api_v1_router.include_router(auth_router)
     api_v1_router.include_router(workspaces_router)
+    api_v1_router.include_router(datasets_router)
     app.include_router(api_v1_router)
 
 
@@ -110,6 +113,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.workspace_provisioner = WorkspaceProvisioningService(WorkspaceRepository())
     app.state.audit_service = AuditService(AuditRepository())
+    app.state.upload_concurrency_guard = WorkspaceUploadConcurrencyGuard(
+        resolved_settings.upload_max_concurrent_per_workspace
+    )
 
     # Middleware runs in reverse order of registration: RequestContextMiddleware
     # is added last so it wraps CORS and every route with a trace ID and timing.

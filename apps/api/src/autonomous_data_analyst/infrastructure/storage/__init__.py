@@ -3,6 +3,8 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from fastapi import Request
+
 from autonomous_data_analyst.infrastructure.storage.errors import (
     InvalidStorageObjectKeyError,
     StorageDeleteError,
@@ -26,8 +28,6 @@ from autonomous_data_analyst.infrastructure.storage.models import (
 from autonomous_data_analyst.ports.storage import StorageBackend
 
 if TYPE_CHECKING:
-    from fastapi import Request
-
     from autonomous_data_analyst.bootstrap.config import Settings
 
 
@@ -44,7 +44,7 @@ def create_storage_backend(settings: "Settings") -> StorageBackend:
     raise StorageUnavailableError(f"Unsupported storage backend: {settings.storage_backend!r}.")
 
 
-def get_storage_backend(request: "Request") -> StorageBackend:
+def get_storage_backend(request: Request) -> StorageBackend:
     """FastAPI dependency returning the application's configured ``StorageBackend``."""
     backend: object = getattr(request.app.state, "storage_backend", None)
     if not isinstance(backend, StorageBackend):

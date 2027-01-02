@@ -305,6 +305,39 @@ class Settings(BaseSettings):
         le=16_777_216,
     )
 
+    # Secure Dataset Upload API configuration (TASK 2.2)
+    # Note: max file size reuses STORAGE_MAX_OBJECT_SIZE_BYTES (100 MB default, FR-012 / OD-007).
+    upload_multipart_overhead_bytes: int = Field(
+        default=1_048_576,  # 1 MiB multipart framing overhead above max file size
+        alias="UPLOAD_MULTIPART_OVERHEAD_BYTES",
+        ge=65_536,
+        le=16_777_216,
+    )
+    upload_rate_limit_window_seconds: int = Field(
+        default=300,
+        alias="UPLOAD_RATE_LIMIT_WINDOW_SECONDS",
+        ge=30,
+        le=3600,
+    )
+    upload_rate_limit_per_workspace: int = Field(
+        default=30,
+        alias="UPLOAD_RATE_LIMIT_PER_WORKSPACE",
+        ge=1,
+        le=1000,
+    )
+    upload_idempotency_stale_seconds: int = Field(
+        default=600,
+        alias="UPLOAD_IDEMPOTENCY_STALE_SECONDS",
+        ge=30,
+        le=86_400,
+    )
+    upload_max_concurrent_per_workspace: int = Field(
+        default=4,
+        alias="UPLOAD_MAX_CONCURRENT_PER_WORKSPACE",
+        ge=1,
+        le=64,
+    )
+
     @field_validator("storage_local_root")
     @classmethod
     def validate_storage_local_root(cls, value: str) -> str:

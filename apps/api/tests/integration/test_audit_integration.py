@@ -163,7 +163,7 @@ def test_audit_schema_indexes_triggers_and_restricted_role(migrated_audit_db: st
                 rev = await conn.run_sync(
                     lambda c: MigrationContext.configure(c).get_current_revision()
                 )
-                assert rev == "0007_create_dataset_registry"
+                assert rev == "0008_create_upload_idempotency"
 
                 indexes = set(
                     (
