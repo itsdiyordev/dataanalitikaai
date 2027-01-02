@@ -6,6 +6,19 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.3.1]` — 2027-01-02 (TASK 2.3.1 — Independent Audit Remediation)
+
+> *Устранены 3 замечания независимого аудита TASK 2.3 (`2307a1f`): блокер определения `header_only` при коротких чтениях/границах буфера, строгая типизированная валидация конфигурации и пред-аллокационная потоковая защита размера CSV-полей.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Header-only detection (`csv_processor.py`):** `_read_and_validate_prefix()` теперь отличает реальный EOF от короткого чтения (`source.read() == b""`), склеивает разделённые BOM и `CRLF`, учитывает все байты против `max_input_bytes`, финализирует UTF-8 декодер при EOF и не отбрасывает данные после заголовка на границе буфера.
+- **Строгая валидация конфигурации (`limits.py`, `models.py`, `schema.py`, `csv_processor.py`, `parquet_processor.py`):** явные проверки типов (запрет `bool` вместо `int`, проверка `parquet_row_group_size`, коллизий `delimiter`/`quote_char`/`escape_char`, `null_values`, `column_types`, `options`, `limits`) с единообразным `ProcessingConfigInvalidError`.
+- **Потоковая защита размера CSV-полей (`csv_processor.py`):** `_StrictUtf8BoundedStream._scan_chunk()` на regex проверяет `max_csv_field_bytes`, незакрытые кавычки на EOF и запрещённые `\n`/`\r` **до** материализации Arrow `RecordBatch`.
+- **Тесты:** расширены `tests/unit/test_csv_processor.py` и `tests/unit/test_limits.py` (короткие чтения, точная граница буфера, усечённый UTF-8, `max_input_bytes` после заголовка, `max_csv_field_bytes` до батча, `escape_char`/quoting, `max_parquet_output_bytes`, параметризованные невалидные конфиги).
+- **Документация:** обновлены [46_CSV_PARQUET_PROCESSING_ENGINE.md](./46_CSV_PARQUET_PROCESSING_ENGINE.md), `README.md` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.3]` — 2027-01-02 (TASK 2.3 — CSV / Parquet Processing Engine)
 
 > *Реализована изолированная переиспользуемая библиотека **`packages/tabular_processing/`** (`pyarrow==27.0.0`, без миграций БД и без интеграции в async ingestion — TASK 2.4 не начата). TASK 2.1 и TASK 2.2 приняты (`dc0af40`).*

@@ -51,6 +51,8 @@ _DECIMAL_RE = re.compile(r"^(decimal128|decimal256)\(\s*(\d+)\s*,\s*(\d+)\s*\)$"
 
 def resolve_override_type(type_name: str) -> pa.DataType:
     """Resolve a documented override type string into a PyArrow DataType."""
+    if not isinstance(type_name, str) or not type_name.strip():
+        raise ProcessingConfigInvalidError("Column type override must be a non-empty string.")
     normalized = type_name.strip().lower()
     if normalized in _OVERRIDE_TYPE_MAP:
         return _OVERRIDE_TYPE_MAP[normalized]

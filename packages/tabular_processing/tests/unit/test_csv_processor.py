@@ -148,3 +148,125 @@ def test_csv_resource_limits() -> None:
             b"id,note\n1," + b"x" * 200 + b"\n",
             limits=ProcessingLimits(max_csv_field_bytes=100),
         )
+
+
+class _ScriptedShortReadStream(io.RawIOBase):
+    """Returns exact pre-scripted chunks to simulate short reads and exact boundaries."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        super().__init__()
+        self._chunks = list(chunks)
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        _ = size
+        if not self._chunks:
+            return b""
+        return self._chunks.pop(0)
+
+
+def test_header_newline_at_exact_read_buffer_boundary() -> None:
+    """TASK 2.3.1 blocker: buffer ending immediately after header newline is NOT header-only."""
+    raw = b"id,name\n1,alice\n2,bob\n"
+    # len(b"id,name\n") == 8: exact read_chunk_bytes boundary!
+    res, pq_bytes = _run_csv(raw, limits=ProcessingLimits(read_chunk_bytes=8))
+    assert res.row_count == 2  # type: ignore[attr-defined]
+    tbl = pq.read_table(io.BytesIO(pq_bytes))
+    assert tbl.column("id").to_pylist() == [1, 2]
+    assert tbl.column("name").to_pylist() == ["alice", "bob"]
+
+
+def test_short_read_stream_splits_bom_crlf_and_header() -> None:
+    """Custom BinaryIO returning short reads across BOM, CRLF, and header newline."""
+    scripted = [
+        b"\xef\xbb",
+        b"\xbf",
+        b"id,ci",
+        b"ty\r",
+        b"\n",
+        b"1,Mo",
+        b"scow\r\n",
+        b"2,Tashkent\n",
+    ]
+    sink = io.BytesIO()
+    res = process_csv_to_parquet(_ScriptedShortReadStream(scripted), sink)  # type: ignore[arg-type]
+    assert res.row_count == 2
+    assert res.column_count == 2
+    tbl = pq.read_table(io.BytesIO(sink.getvalue()))
+    assert tbl.column("city").to_pylist() == ["Moscow", "Tashkent"]
+
+
+def test_header_only_with_and_without_trailing_newline() -> None:
+    for payload in (b"id,name\n", b"id,name", b"id,name\r\n", b"\xef\xbb\xbfid,name"):
+        res, pq_bytes = _run_csv(payload)
+        assert res.row_count == 0  # type: ignore[attr-defined]
+        assert res.column_count == 2  # type: ignore[attr-defined]
+        pf = pq.ParquetFile(io.BytesIO(pq_bytes))
+        assert pf.metadata.num_rows == 0
+
+
+def test_truncated_utf8_at_eof_and_size_exceeded_after_header() -> None:
+    # Truncated multi-byte UTF-8 sequence in header-only input.
+    with pytest.raises(CsvEncodingUnsupportedError):
+        _run_csv(b"id,\xc3")
+    # Truncated multi-byte UTF-8 sequence in data row at EOF.
+    with pytest.raises(CsvEncodingUnsupportedError):
+        _run_csv(b"id,city\n1,\xc3")
+    # Input exceeds max_input_bytes right after the header fits.
+    src = _ScriptedShortReadStream([b"id,name\n", b"1,alice\n", b"2,bob\n"])
+    with pytest.raises(DatasetFileTooLargeError):
+        process_csv_to_parquet(
+            src,  # type: ignore[arg-type]
+            io.BytesIO(),
+            limits=ProcessingLimits(max_input_bytes=12, read_chunk_bytes=8),
+        )
+
+
+def test_oversized_field_rejected_before_batch_materialization() -> None:
+    """Adversarial oversized field fails inside streaming scanner before Arrow batch check."""
+    from unittest.mock import patch
+
+    import tabular_processing.csv_processor as cp
+
+    # Note: 5000 bytes > max_csv_field_bytes=100, and stream stops before emitting any batch.
+    raw = b"id,payload\n1," + b"A" * 5000 + b"\n"
+    with (
+        patch.object(
+            cp,
+            "_check_batch_field_sizes",
+            side_effect=AssertionError("Must reject before Arrow batch materialization!"),
+        ),
+        pytest.raises(CsvMalformedRowError),
+    ):
+        _run_csv(raw, limits=ProcessingLimits(max_csv_field_bytes=100))
+
+
+def test_quoting_escaping_and_output_size_limit() -> None:
+    from tabular_processing import ProcessingOutputTooLargeError
+
+    # Unterminated quote at EOF even when newlines_in_values=True.
+    with pytest.raises(CsvMalformedRowError):
+        _run_csv(
+            b'id,note\n1,"still open\n2,ok',
+            options=CsvProcessingOptions(newlines_in_values=True),
+        )
+    # Doubled quotes and escape_char.
+    res_q, pq_q = _run_csv(b'id,note\n1,"say ""hi"""\n')
+    assert res_q.row_count == 1  # type: ignore[attr-defined]
+    assert pq.read_table(io.BytesIO(pq_q)).column("note").to_pylist() == ['say "hi"']
+
+    res_e, pq_e = _run_csv(
+        b'id,note\n1,"a\\"b"\n',
+        options=CsvProcessingOptions(double_quote=False, escape_char="\\"),
+    )
+    assert res_e.row_count == 1  # type: ignore[attr-defined]
+    assert pq.read_table(io.BytesIO(pq_e)).column("note").to_pylist() == ['a"b']
+
+    # Output size limit enforcement.
+    big_csv = (
+        "id,note\n" + "".join(f"{i},value_{i}_payload_padding\n" for i in range(500))
+    ).encode()
+    with pytest.raises(ProcessingOutputTooLargeError):
+        _run_csv(big_csv, limits=ProcessingLimits(max_parquet_output_bytes=200))

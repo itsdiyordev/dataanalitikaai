@@ -26,9 +26,14 @@ DEFAULT_THRIFT_CONTAINER_SIZE_LIMIT = 100_000
 DEFAULT_READ_CHUNK_BYTES = 1 * MIB
 
 
-def _require_positive_int(name: str, value: int) -> None:
+def _require_positive_int(name: str, value: object) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ProcessingConfigInvalidError(f"Limit {name} must be a positive integer.")
+
+
+def _require_non_negative_int(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ProcessingConfigInvalidError(f"Limit {name} must be a non-negative integer.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,12 +84,7 @@ class ProcessingLimits:
         for field_name, val in positive_fields:
             _require_positive_int(field_name, val)
 
-        if (
-            isinstance(self.max_rows, bool)
-            or not isinstance(self.max_rows, int)
-            or self.max_rows < 0
-        ):
-            raise ProcessingConfigInvalidError("Limit max_rows must be a non-negative integer.")
+        _require_non_negative_int("max_rows", self.max_rows)
 
         if (
             self.max_parquet_row_group_uncompressed_bytes

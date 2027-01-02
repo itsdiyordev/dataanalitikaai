@@ -77,29 +77,75 @@ class CsvProcessingOptions:
     parquet_row_group_size: int | None = None
 
     def __post_init__(self) -> None:
-        if len(self.delimiter) != 1 or self.delimiter not in ALLOWED_CSV_DELIMITERS:
+        if not isinstance(self.delimiter, str) or (
+            len(self.delimiter) != 1 or self.delimiter not in ALLOWED_CSV_DELIMITERS
+        ):
             raise ProcessingConfigInvalidError(
                 "CSV delimiter must be a single supported character."
             )
-        if self.quote_char is not None and len(self.quote_char) != 1:
-            raise ProcessingConfigInvalidError("CSV quote_char must be a single character or None.")
-        if self.escape_char is not None and len(self.escape_char) != 1:
-            raise ProcessingConfigInvalidError(
-                "CSV escape_char must be a single character or None."
-            )
-        if self.parquet_compression not in ALLOWED_PARQUET_COMPRESSIONS:
+        if self.quote_char is not None:
+            if (
+                not isinstance(self.quote_char, str)
+                or len(self.quote_char) != 1
+                or self.quote_char in ("\n", "\r", "\x00")
+            ):
+                raise ProcessingConfigInvalidError(
+                    "CSV quote_char must be a single valid character or None."
+                )
+            if self.quote_char == self.delimiter:
+                raise ProcessingConfigInvalidError("CSV quote_char must differ from delimiter.")
+        if self.escape_char is not None:
+            if (
+                not isinstance(self.escape_char, str)
+                or len(self.escape_char) != 1
+                or self.escape_char in ("\n", "\r", "\x00")
+            ):
+                raise ProcessingConfigInvalidError(
+                    "CSV escape_char must be a single valid character or None."
+                )
+            if self.escape_char == self.delimiter or self.escape_char == self.quote_char:
+                raise ProcessingConfigInvalidError(
+                    "CSV escape_char must differ from delimiter and quote_char."
+                )
+        for bool_name, bool_val in (
+            ("double_quote", self.double_quote),
+            ("newlines_in_values", self.newlines_in_values),
+            ("ignore_empty_lines", self.ignore_empty_lines),
+            ("allow_utf8_bom", self.allow_utf8_bom),
+            ("strings_can_be_null", self.strings_can_be_null),
+        ):
+            if not isinstance(bool_val, bool):
+                raise ProcessingConfigInvalidError(f"Option {bool_name} must be a boolean.")
+        if not isinstance(self.parquet_compression, str) or (
+            self.parquet_compression not in ALLOWED_PARQUET_COMPRESSIONS
+        ):
             raise ProcessingConfigInvalidError("Unsupported Parquet compression codec.")
-        if self.parquet_version not in ALLOWED_PARQUET_VERSIONS:
+        if not isinstance(self.parquet_version, str) or (
+            self.parquet_version not in ALLOWED_PARQUET_VERSIONS
+        ):
             raise ProcessingConfigInvalidError("Unsupported Parquet format version.")
         if self.parquet_row_group_size is not None and (
-            isinstance(self.parquet_row_group_size, bool) or self.parquet_row_group_size <= 0
+            isinstance(self.parquet_row_group_size, bool)
+            or not isinstance(self.parquet_row_group_size, int)
+            or self.parquet_row_group_size <= 0
         ):
             raise ProcessingConfigInvalidError(
                 "parquet_row_group_size must be a positive integer or None."
             )
+        if not isinstance(self.null_values, tuple):
+            raise ProcessingConfigInvalidError("null_values must be a tuple of strings.")
         for token in self.null_values:
             if not isinstance(token, str):
                 raise ProcessingConfigInvalidError("null_values entries must be strings.")
+        if not isinstance(self.column_types, Mapping):
+            raise ProcessingConfigInvalidError("column_types must be a mapping of str to str.")
+        for col_name, col_type in self.column_types.items():
+            if not isinstance(col_name, str) or not col_name or not col_name.strip():
+                raise ProcessingConfigInvalidError("column_types keys must be non-empty strings.")
+            if not isinstance(col_type, str) or not col_type.strip():
+                raise ProcessingConfigInvalidError(
+                    "column_types values must be non-empty type name strings."
+                )
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import codecs
 import csv
 import io
+import re
 from typing import BinaryIO
 
 import pyarrow as pa
@@ -61,8 +62,30 @@ _UNSUPPORTED_BOMS: tuple[bytes, ...] = (
 )
 
 
+def _build_special_chars_re(
+    *,
+    delimiter: str,
+    quote_char: str | None,
+    escape_char: str | None,
+) -> re.Pattern[bytes]:
+    chars = bytearray(b"\r\n")
+    chars.extend(delimiter.encode("ascii"))
+    if quote_char is not None:
+        chars.extend(quote_char.encode("ascii"))
+    if escape_char is not None:
+        chars.extend(escape_char.encode("ascii"))
+    escaped = b"".join(re.escape(bytes([c])) for c in dict.fromkeys(chars))
+    return re.compile(b"[" + escaped + b"]")
+
+
 class _StrictUtf8BoundedStream(io.RawIOBase):
-    """Streaming BinaryIO wrapper enforcing max_input_bytes, UTF-8 validity, and quote closure."""
+    """Streaming BinaryIO enforcing max_input_bytes, UTF-8, quotes, and field byte bounds.
+
+    Note on memory bounds:
+        The inline field-size scanner rejects oversized CSV cells *before* PyArrow
+        materializes an Arrow RecordBatch for them. PyArrow's internal C++ read
+        buffers (bounded by ``csv_inference_block_bytes`` and ``batch_size``) still apply.
+    """
 
     def __init__(
         self,
@@ -73,9 +96,12 @@ class _StrictUtf8BoundedStream(io.RawIOBase):
         allow_utf8_bom: bool,
         already_read: int,
         skip_bom_len: int,
+        delimiter: str = ",",
         quote_char: str | None = '"',
         escape_char: str | None = None,
         newlines_in_values: bool = False,
+        max_field_bytes: int = 1024 * 1024,
+        prefix_at_eof: bool = False,
     ) -> None:
         super().__init__()
         self._source = source
@@ -83,44 +109,111 @@ class _StrictUtf8BoundedStream(io.RawIOBase):
         self._max_input_bytes = max_input_bytes
         self._bytes_read = already_read
         self._allow_utf8_bom = allow_utf8_bom
+        self._delim_byte: int = ord(delimiter)
         self._quote_byte: int | None = ord(quote_char) if quote_char is not None else None
         self._escape_byte: int | None = ord(escape_char) if escape_char is not None else None
         self._newlines_in_values = newlines_in_values
+        self._max_field_bytes = max_field_bytes
+        self._special_re = _build_special_chars_re(
+            delimiter=delimiter,
+            quote_char=quote_char,
+            escape_char=escape_char,
+        )
         self._in_quotes = False
         self._escaped = False
+        self._current_field_bytes = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-        # Feed already-validated prefix bytes (minus stripped BOM) into decoder and quote tracker.
+        self._eof = prefix_at_eof
         if self._buf:
             initial = bytes(self._buf)
             try:
-                self._decoder.decode(initial, final=False)
+                self._decoder.decode(initial, final=prefix_at_eof)
             except UnicodeDecodeError as exc:
                 raise CsvEncodingUnsupportedError() from exc
-            self._update_quote_state(initial)
-        self._eof = False
+            self._scan_chunk(initial)
+            if prefix_at_eof and self._in_quotes:
+                raise CsvMalformedRowError("CSV contains an unterminated quoted field.")
 
-    def _update_quote_state(self, data: bytes) -> None:
-        if self._quote_byte is None:
-            return
+    def _scan_chunk(self, data: bytes) -> None:
+        """Fast regex scan over special bytes enforcing quotes, newlines, and field size."""
         qb = self._quote_byte
         eb = self._escape_byte
+        db = self._delim_byte
+        allow_nl = self._newlines_in_values
+        max_fb = self._max_field_bytes
         in_q = self._in_quotes
         esc = self._escaped
-        allow_nl = self._newlines_in_values
-        for byte in data:
+        field_bytes = self._current_field_bytes
+
+        pos = 0
+        for match in self._special_re.finditer(data):
+            idx = match.start()
+            span = idx - pos
+            if span > 0:
+                if esc:
+                    # First byte after escape_char was escaped literal content.
+                    esc = False
+                field_bytes += span
+                if field_bytes > max_fb:
+                    raise CsvMalformedRowError(
+                        "CSV field value exceeds the configured maximum field size."
+                    )
+            byte = data[idx]
+            pos = idx + 1
+
             if esc:
                 esc = False
+                field_bytes += 1
+                if field_bytes > max_fb:
+                    raise CsvMalformedRowError(
+                        "CSV field value exceeds the configured maximum field size."
+                    )
                 continue
+
             if eb is not None and byte == eb:
                 esc = True
                 continue
-            if byte == qb:
+
+            if qb is not None and byte == qb:
                 in_q = not in_q
                 continue
-            if in_q and not allow_nl and byte in (10, 13):
-                raise CsvMalformedRowError("CSV contains a newline inside a quoted field.")
+
+            if byte in (10, 13):
+                if in_q:
+                    if not allow_nl:
+                        raise CsvMalformedRowError("CSV contains a newline inside a quoted field.")
+                    field_bytes += 1
+                    if field_bytes > max_fb:
+                        raise CsvMalformedRowError(
+                            "CSV field value exceeds the configured maximum field size."
+                        )
+                else:
+                    field_bytes = 0
+                continue
+
+            if byte == db:
+                if in_q:
+                    field_bytes += 1
+                    if field_bytes > max_fb:
+                        raise CsvMalformedRowError(
+                            "CSV field value exceeds the configured maximum field size."
+                        )
+                else:
+                    field_bytes = 0
+
+        tail = len(data) - pos
+        if tail > 0:
+            if esc:
+                esc = False
+            field_bytes += tail
+            if field_bytes > max_fb:
+                raise CsvMalformedRowError(
+                    "CSV field value exceeds the configured maximum field size."
+                )
+
         self._in_quotes = in_q
         self._escaped = esc
+        self._current_field_bytes = field_bytes
 
     @property
     def bytes_read(self) -> int:
@@ -161,7 +254,7 @@ class _StrictUtf8BoundedStream(io.RawIOBase):
             self._decoder.decode(chunk, final=False)
         except UnicodeDecodeError as exc:
             raise CsvEncodingUnsupportedError() from exc
-        self._update_quote_state(chunk)
+        self._scan_chunk(chunk)
 
         take = len(chunk)
         mv[:take] = chunk
@@ -206,62 +299,123 @@ class _CountingSink(io.RawIOBase):
         return written if written is not None else len(data)
 
 
+def _find_header_line_end(header_bytes: bytes) -> int | None:
+    """Return byte index immediately after the first line break, or None if not found."""
+    nl_idx = header_bytes.find(b"\n")
+    cr_idx = header_bytes.find(b"\r")
+    if nl_idx == -1 and cr_idx == -1:
+        return None
+    if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
+        if cr_idx + 1 < len(header_bytes) and header_bytes[cr_idx + 1] == ord("\n"):
+            return cr_idx + 2
+        return cr_idx + 1
+    return nl_idx + 1
+
+
 def _read_and_validate_prefix(
     source: BinaryIO,
     *,
     options: CsvProcessingOptions,
     limits: ProcessingLimits,
-) -> tuple[bytes, int, int, list[str], bool]:
-    """Read bounded initial bytes, validate encoding/BOM and header row.
+) -> tuple[bytes, int, int, list[str], bool, bool]:
+    """Read bounded initial bytes, distinguish real EOF from short reads, validate header.
 
-    Returns ``(prefix_bytes, total_bytes_read, skip_bom_len, header_names, header_only)``.
+    Returns ``(prefix_bytes, total_bytes_read, skip_bom_len, header_names, header_only, saw_eof)``.
     """
-    read_size = min(limits.read_chunk_bytes, limits.max_input_bytes + 1)
-    first_chunk = source.read(read_size)
-    if not first_chunk:
-        raise DatasetFileEmptyError()
-    total_read = len(first_chunk)
-    if total_read > limits.max_input_bytes:
-        raise DatasetFileTooLargeError()
+    buf = bytearray()
+    total_read = 0
+    saw_eof = False
 
+    def _read_more() -> bytes:
+        nonlocal total_read, saw_eof
+        remaining_allowance = limits.max_input_bytes + 1 - total_read
+        if remaining_allowance <= 0:
+            raise DatasetFileTooLargeError()
+        ask = min(limits.read_chunk_bytes, remaining_allowance)
+        chunk = source.read(ask)
+        if not chunk:
+            saw_eof = True
+            return b""
+        total_read += len(chunk)
+        if total_read > limits.max_input_bytes:
+            raise DatasetFileTooLargeError()
+        buf.extend(chunk)
+        return chunk
+
+    # Read until we have at least 4 bytes (enough to detect any BOM across short reads) or EOF.
+    while len(buf) < 4 and not saw_eof:
+        _read_more()
+
+    if len(buf) == 0:
+        raise DatasetFileEmptyError()
+
+    initial_bytes = bytes(buf)
     for bom in _UNSUPPORTED_BOMS:
-        if first_chunk.startswith(bom):
+        if initial_bytes.startswith(bom):
             raise CsvEncodingUnsupportedError("Only UTF-8 encoded CSV files are supported.")
 
     skip_bom_len = 0
-    if first_chunk.startswith(_UTF8_BOM):
+    if initial_bytes.startswith(_UTF8_BOM):
         if not options.allow_utf8_bom:
             raise CsvEncodingUnsupportedError("UTF-8 BOM is disabled by processing options.")
         skip_bom_len = len(_UTF8_BOM)
 
-    payload = first_chunk[skip_bom_len:]
-    if not payload:
+    if len(buf) <= skip_bom_len and saw_eof:
         raise DatasetFileEmptyError()
-    if b"\x00" in payload:
+    if b"\x00" in buf[skip_bom_len:]:
         raise CsvEncodingUnsupportedError("CSV contains binary NUL bytes.")
 
-    # Ensure we have the full header line in prefix (bounded by csv_inference_block_bytes).
-    buf = bytearray(first_chunk)
-    while b"\n" not in buf[skip_bom_len:] and b"\r" not in buf[skip_bom_len:]:
-        if len(buf) >= limits.csv_inference_block_bytes:
+    # Read until a full header line break is seen (bounded by csv_inference_block_bytes) or EOF.
+    while not saw_eof:
+        header_view = bytes(buf[skip_bom_len:])
+        line_end = _find_header_line_end(header_view)
+        if line_end is not None:
+            # Handle CRLF split across two short reads (trailing '\r' right at buffer end).
+            if header_view.endswith(b"\r") and line_end == len(header_view):
+                extra = _read_more()
+                if extra and b"\x00" in extra:
+                    raise CsvEncodingUnsupportedError("CSV contains binary NUL bytes.")
+                continue
             break
-        more = source.read(min(limits.read_chunk_bytes, limits.max_input_bytes + 1 - total_read))
-        if not more:
-            break
-        total_read += len(more)
-        if total_read > limits.max_input_bytes:
-            raise DatasetFileTooLargeError()
-        if b"\x00" in more:
+        if len(header_view) >= limits.csv_inference_block_bytes:
+            # Probe once more only to distinguish exact-size header-only EOF from oversized header.
+            extra = _read_more()
+            if not extra:
+                break
+            if b"\x00" in extra:
+                raise CsvEncodingUnsupportedError("CSV contains binary NUL bytes.")
+            if _find_header_line_end(bytes(buf[skip_bom_len:])) is None:
+                raise CsvHeaderInvalidError(
+                    "CSV header row exceeds the configured inference block size."
+                )
+            continue
+        extra = _read_more()
+        if extra and b"\x00" in extra:
             raise CsvEncodingUnsupportedError("CSV contains binary NUL bytes.")
-        buf.extend(more)
+
+    # CRITICAL (TASK 2.3.1): Never treat a buffer ending immediately after the header newline
+    # as header-only unless we have actually observed EOF (``source.read() == b""``)!
+    while not saw_eof:
+        header_view = bytes(buf[skip_bom_len:])
+        line_end = _find_header_line_end(header_view)
+        if line_end is None or line_end < len(header_view):
+            break
+        extra = _read_more()
+        if extra and b"\x00" in extra:
+            raise CsvEncodingUnsupportedError("CSV contains binary NUL bytes.")
 
     raw_prefix = bytes(buf)
     header_bytes = raw_prefix[skip_bom_len:]
+    if not header_bytes:
+        raise DatasetFileEmptyError()
 
-    # Strictly decode prefix up to first line boundary (wait for full UTF-8 char if split).
+    line_end = _find_header_line_end(header_bytes)
+    header_only = saw_eof and (line_end is None or line_end == len(header_bytes))
+
+    # Strictly decode UTF-8 (final=True when we have reached EOF for header-only input).
     try:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-        prefix_text = decoder.decode(header_bytes, final=False)
+        prefix_text = decoder.decode(header_bytes, final=header_only)
     except UnicodeDecodeError as exc:
         raise CsvEncodingUnsupportedError() from exc
 
@@ -288,25 +442,6 @@ def _read_and_validate_prefix(
             raise CsvHeaderInvalidError("CSV header row is missing or empty.") from exc
         except csv.Error as exc:
             raise CsvHeaderInvalidError("CSV header row is malformed.") from exc
-
-        # Detect whether there is any data content after the header line.
-        if "\n" not in header_bytes.decode("utf-8", errors="ignore") and "\r" not in (
-            header_bytes.decode("utf-8", errors="ignore")
-        ):
-            header_only = True
-        else:
-            # Find byte slice after first header line break.
-            nl_idx = header_bytes.find(b"\n")
-            cr_idx = header_bytes.find(b"\r")
-            if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
-                after = (
-                    header_bytes[cr_idx + 2 :]
-                    if header_bytes[cr_idx : cr_idx + 2] == b"\r\n"
-                    else header_bytes[cr_idx + 1 :]
-                )
-            else:
-                after = header_bytes[nl_idx + 1 :]
-            header_only = len(after) == 0
     finally:
         csv.field_size_limit(old_limit)
 
@@ -316,7 +451,7 @@ def _read_and_validate_prefix(
         max_column_name_length=limits.max_column_name_length,
         is_csv_header=True,
     )
-    return raw_prefix, total_read, skip_bom_len, header_names, header_only
+    return raw_prefix, total_read, skip_bom_len, header_names, header_only, saw_eof
 
 
 def _classify_pyarrow_csv_error(exc: Exception) -> ProcessingError:
@@ -365,6 +500,10 @@ def process_csv_to_parquet(
     Caller owns both ``source`` and ``parquet_sink`` (and cleans up ``parquet_sink``
     on failure). This function never opens filesystem paths or writes to storage.
     """
+    if options is not None and not isinstance(options, CsvProcessingOptions):
+        raise ProcessingConfigInvalidError("options must be a CsvProcessingOptions instance.")
+    if limits is not None and not isinstance(limits, ProcessingLimits):
+        raise ProcessingConfigInvalidError("limits must be a ProcessingLimits instance.")
     resolved_options = options or CsvProcessingOptions()
     resolved_limits = limits or ProcessingLimits()
 
@@ -376,8 +515,8 @@ def process_csv_to_parquet(
     if len(arrow_column_types) > resolved_limits.max_columns:
         raise DatasetTooManyColumnsError()
 
-    prefix, total_read, skip_bom_len, header_names, header_only = _read_and_validate_prefix(
-        source, options=resolved_options, limits=resolved_limits
+    prefix, total_read, skip_bom_len, header_names, header_only, saw_eof = (
+        _read_and_validate_prefix(source, options=resolved_options, limits=resolved_limits)
     )
 
     # Reject unknown override columns to catch typos early rather than silently ignoring them.
@@ -394,9 +533,12 @@ def process_csv_to_parquet(
         allow_utf8_bom=resolved_options.allow_utf8_bom,
         already_read=total_read,
         skip_bom_len=skip_bom_len,
+        delimiter=resolved_options.delimiter,
         quote_char=resolved_options.quote_char,
         escape_char=resolved_options.escape_char,
         newlines_in_values=resolved_options.newlines_in_values,
+        max_field_bytes=resolved_limits.max_csv_field_bytes,
+        prefix_at_eof=saw_eof,
     )
 
     read_opts = pacsv.ReadOptions(

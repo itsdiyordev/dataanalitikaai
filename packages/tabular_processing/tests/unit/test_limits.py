@@ -53,14 +53,92 @@ def test_invalid_limits_rejected(kwargs: dict[str, object]) -> None:
         {"delimiter": ""},
         {"delimiter": ",,"},
         {"delimiter": "x"},
+        {"delimiter": 123},
         {"quote_char": '""'},
+        {"quote_char": ","},
+        {"quote_char": "\n"},
+        {"quote_char": 123},
         {"escape_char": "\\\\"},
+        {"escape_char": ","},
+        {"escape_char": '"'},
+        {"escape_char": "\r"},
+        {"escape_char": 123},
+        {"double_quote": "yes"},
+        {"double_quote": 1},
+        {"newlines_in_values": 0},
+        {"ignore_empty_lines": "false"},
+        {"allow_utf8_bom": None},
+        {"strings_can_be_null": 1},
+        {"null_values": "NA"},
+        {"null_values": ["NA"]},
+        {"null_values": (123,)},
+        {"column_types": ["id", "string"]},
+        {"column_types": {"": "string"}},
+        {"column_types": {"  ": "string"}},
+        {"column_types": {123: "string"}},
+        {"column_types": {"id": ""}},
+        {"column_types": {"id": 123}},
         {"parquet_compression": "lz4_invalid"},
+        {"parquet_compression": 42},
         {"parquet_version": "9.9"},
+        {"parquet_version": 2.6},
         {"parquet_row_group_size": 0},
+        {"parquet_row_group_size": -5},
         {"parquet_row_group_size": True},
+        {"parquet_row_group_size": "100"},
+        {"parquet_row_group_size": 12.5},
     ],
 )
 def test_invalid_csv_options_rejected(kwargs: dict[str, object]) -> None:
     with pytest.raises(ProcessingConfigInvalidError):
         CsvProcessingOptions(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_input_bytes": 1.5},
+        {"max_input_bytes": "100"},
+        {"max_input_bytes": None},
+        {"max_rows": False},
+        {"max_rows": 1.2},
+        {"max_columns": True},
+        {"batch_size": "100"},
+        {"max_parquet_metadata_bytes": False},
+    ],
+)
+def test_invalid_limit_types_rejected(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ProcessingConfigInvalidError):
+        ProcessingLimits(**kwargs)  # type: ignore[arg-type]
+
+
+def test_wrong_options_or_limits_objects_rejected() -> None:
+    import io
+
+    from tabular_processing import inspect_and_validate_parquet, process_csv_to_parquet
+    from tabular_processing.schema import resolve_override_type
+
+    with pytest.raises(ProcessingConfigInvalidError):
+        resolve_override_type(None)  # type: ignore[arg-type]
+    with pytest.raises(ProcessingConfigInvalidError):
+        resolve_override_type(123)  # type: ignore[arg-type]
+    with pytest.raises(ProcessingConfigInvalidError):
+        resolve_override_type(True)  # type: ignore[arg-type]
+
+    with pytest.raises(ProcessingConfigInvalidError):
+        process_csv_to_parquet(
+            io.BytesIO(b"a\n1\n"),
+            io.BytesIO(),
+            options={"delimiter": ","},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ProcessingConfigInvalidError):
+        process_csv_to_parquet(
+            io.BytesIO(b"a\n1\n"),
+            io.BytesIO(),
+            limits={"max_rows": 10},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ProcessingConfigInvalidError):
+        inspect_and_validate_parquet(
+            io.BytesIO(b""),
+            limits={"max_rows": 10},  # type: ignore[arg-type]
+        )

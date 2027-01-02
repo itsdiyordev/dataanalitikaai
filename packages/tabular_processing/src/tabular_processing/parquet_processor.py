@@ -29,6 +29,7 @@ from tabular_processing.errors import (
     ParquetCorruptError,
     ParquetMetadataInvalidError,
     ParquetResourceLimitError,
+    ProcessingConfigInvalidError,
     ProcessingError,
     ProcessingInternalError,
     ProcessingSourceNotSeekableError,
@@ -136,6 +137,8 @@ def inspect_and_validate_parquet(
     limits: ProcessingLimits | None = None,
 ) -> ProcessingResult:
     """Validate Parquet metadata, schema, checksums, and all data batches incrementally."""
+    if limits is not None and not isinstance(limits, ProcessingLimits):
+        raise ProcessingConfigInvalidError("limits must be a ProcessingLimits instance.")
     resolved_limits = limits or ProcessingLimits()
     file_size = _preflight_binary_bounds(source, resolved_limits)
 
