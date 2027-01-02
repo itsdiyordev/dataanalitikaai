@@ -354,3 +354,86 @@ def test_concurrent_oversized_uploads_and_pre_parse_admission_guard(tmp_path: Pa
 
     asyncio.run(run_concurrent())
     assert _storage_counts(storage_root) == (0, 0)
+
+
+def test_admission_guard_cannot_be_bypassed_by_invalid_or_noncanonical_dataset_id(
+    tmp_path: Path,
+) -> None:
+    """Round 2 P1: invalid/non-canonical dataset_id paths MUST hit GlobalUploadAdmissionGuard."""
+    storage_root = tmp_path / "storage"
+    storage_root.mkdir()
+    app = create_app(_make_settings(storage_root, UPLOAD_MAX_GLOBAL_CONCURRENT=1))
+    boundary = "BYPASSBOUND"
+    body = _multipart_body(
+        boundary=boundary,
+        files=[("file", "a.csv", "text/csv", b"a,b\n1,2\n")],
+    )
+    bypass_paths = [
+        "/api/v1/datasets/not-a-uuid/versions/uploads",
+        "/api/v1/datasets/00000000000000000000000000000001/versions/uploads",
+        "/api/v1/datasets/00000000-0000-0000-0000-000000000001/versions/uploads",
+        "/api/v1/datasets/00000000-0000-0000-0000-000000000001/versions/uploads/",
+        "/api/v1/datasets/not-a-uuid/versions/uploads/",
+        "/api/v1/datasets/uploads/",
+    ]
+
+    async def run_check() -> None:
+        assert await app.state.global_upload_admission_guard.try_acquire()
+        try:
+            for path in bypass_paths:
+                st, hdrs, raw, pulled = await _call_asgi(
+                    app,
+                    method="POST",
+                    path=path,
+                    headers=[
+                        (
+                            b"content-type",
+                            f"multipart/form-data; boundary={boundary}".encode("ascii"),
+                        ),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                    chunks=[body],
+                )
+                assert st == 429, f"{path}: expected 429, got {st} {raw!r}"
+                assert "application/json" in hdrs.get("content-type", "")
+                assert b"UPLOAD_CONCURRENCY_LIMIT" in raw
+                assert pulled == 0, f"{path}: expected 0 bytes pulled, got {pulled}"
+
+            # Oversized body to invalid dataset_id also rejected before full read.
+            big_body = _multipart_body(
+                boundary=boundary,
+                files=[("file", "big.csv", "text/csv", b"a,b\n" + b"1,2\n" * 40_000)],
+            )
+            st_big, _h, raw_big, pulled_big = await _call_asgi(
+                app,
+                method="POST",
+                path="/api/v1/datasets/not-a-uuid/versions/uploads",
+                headers=[
+                    (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+                    (b"content-length", str(len(big_body)).encode("ascii")),
+                ],
+                chunks=_split_chunks(big_body, 16_384),
+            )
+            assert st_big == 413
+            assert b"UPLOAD_TOO_LARGE" in raw_big
+            assert pulled_big == 0
+        finally:
+            await app.state.global_upload_admission_guard.release()
+
+        assert app.state.global_upload_admission_guard.active_count == 0
+        # When admission slot is free, valid UUID route passes middleware into FastAPI
+        # (returns 401 when DB is active or 503 when lifespan-less unit app has no DB).
+        st_ok, _h2, raw_ok, _p2 = await _call_asgi(
+            app,
+            method="POST",
+            path="/api/v1/datasets/00000000-0000-0000-0000-000000000001/versions/uploads",
+            headers=[
+                (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+            chunks=[body],
+        )
+        assert st_ok in {401, 503}, raw_ok
+
+    asyncio.run(run_check())
+    assert _storage_counts(storage_root) == (0, 0)

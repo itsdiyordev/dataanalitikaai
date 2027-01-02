@@ -33,10 +33,11 @@ from autonomous_data_analyst.bootstrap.logging import get_trace_id
 
 logger = logging.getLogger("autonomous_data_analyst.uploads")
 
-_UPLOAD_PATH_RE = re.compile(
-    r"^/api/v1/datasets/(?:uploads|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/versions/uploads)$"
-)
+# Match EVERY path shape that Starlette/FastAPI can route to either upload endpoint,
+# including invalid/non-canonical dataset_id segments and optional trailing slashes.
+# FastAPI parses multipart bodies BEFORE validating path UUIDs or solving dependencies,
+# so pre-parse admission MUST NOT depend on canonical UUID matching.
+_UPLOAD_PATH_RE = re.compile(r"^/api/v1/datasets/(?:uploads|[^/]+/versions/uploads)/?$")
 
 
 class GlobalUploadAdmissionGuard:

@@ -6,6 +6,21 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.2 remediation round 2]` — 2027-01-02 (TASK 2.2 — Round 2 Hardening)
+
+> *Устранены 5 замечаний (3×P1, 2×P2) второго независимого ревью TASK 2.2 (`9896045`): обход pre-parse admission по невалидному `dataset_id`, гонка верификатора амбивалентного `COMMIT`, долговечное восстановление unkeyed-загрузок (аддитивная миграция `0010_upload_recovery_attempts`), продление аренды с fencing-токеном и безопасный отказ `downgrade()` в `0009`/`0010`.*
+
+### Исправлено и усилено (Fixed / Hardened)
+- **Pre-parse admission (`upload_middleware.py`):** `_UPLOAD_PATH_RE` расширен на любой сегмент `[^/]+` и опциональный trailing slash (`^/api/v1/datasets/(?:uploads|[^/]+/versions/uploads)/?$`), исключая обход `GlobalUploadAdmissionGuard` через `not-a-uuid` / неканонический UUID.
+- **Гонка верификатора `COMMIT` (`upload_service.py`):** `_verify_commit_outcome_after_exception()` сначала задаёт `SET LOCAL lock_timeout` (`UPLOAD_VERIFY_LOCK_TIMEOUT_MS=5000`) и захватывает `SELECT ... FOR UPDATE` на строке резервации, ожидая завершения TX3 до проверки `dataset_versions`. При `lock_timeout`, потере fencing-токена или недоступности БД объект сохраняется (`503 UPLOAD_COMMIT_UNCERTAIN`).
+- **Долговечные unkeyed-попытки (`0010_upload_recovery_attempts`, `idempotency.py`, `upload_service.py`):** добавлен `is_client_idempotent`, `idempotency_key` стал nullable с CHECK-инвариантом; каждая загрузка без заголовка получает внутреннюю долговечную запись и `pending_object_key` до `put_object()`; добавлен `reconcile_attempt(workspace_id, attempt_id)`.
+- **Продление аренды (`upload_service.py`, `config.py`):** добавлен `_lease_heartbeat_loop` с атомарным `renew_lease()` (проверка `reservation_token` и `status='in_progress'`); при потере токена поток отменяется безопасно без перезаписи нового владельца.
+- **Безопасный `downgrade()` (`0009` и `0010`):** вместо тихого `DELETE` миграции проверяют наличие активных/неразрешённых/unkeyed записей и прерываются с понятным `RuntimeError`.
+- **Тесты:** добавлены регрессионные тесты по всем 5 пунктам в `test_upload_body_limits.py` и `test_upload_integration.py` (реальный TX3-lock wait на PostgreSQL, unkeyed recovery, lease renewal & fencing, безопасный downgrade).
+- **Документация:** обновлены [45_SECURE_UPLOAD_API_IMPLEMENTATION.md](./45_SECURE_UPLOAD_API_IMPLEMENTATION.md), `README.md` и `docs/13_CHANGELOG.md`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.2 remediation]` — 2027-01-02 (TASK 2.2 — Independent Review Remediation)
 
 > *Устранены 3 замечания P1 независимого ревью TASK 2.2 (`37c9b51`): реальная pre-parse защита multipart-тела, двухэтапные долговечные резервации идемпотентности (аддитивная миграция `0009_harden_upload_idempotency`) и безопасная обработка неопределённого `COMMIT`.*

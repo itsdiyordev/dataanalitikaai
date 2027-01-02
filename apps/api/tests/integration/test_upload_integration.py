@@ -225,8 +225,9 @@ def migrated_upload_db() -> str:
     old_url = os.environ.get("DATABASE_URL")
     try:
         cfg = _alembic_cfg(TEST_DATABASE_URL)
-        command.upgrade(cfg, "0008_create_upload_idempotency")
         command.upgrade(cfg, "0009_harden_upload_idempotency")
+        command.upgrade(cfg, "0010_upload_recovery_attempts")
+        command.downgrade(cfg, "0009_harden_upload_idempotency")
         command.downgrade(cfg, "0008_create_upload_idempotency")
         command.upgrade(cfg, "head")
         return TEST_DATABASE_URL
@@ -259,7 +260,7 @@ def test_upload_lifecycle_validation_idempotency_and_isolation(
                     rev = await conn.run_sync(
                         lambda sc: MigrationContext.configure(sc).get_current_revision()
                     )
-                    assert rev == "0009_harden_upload_idempotency"
+                    assert rev == "0010_upload_recovery_attempts"
 
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(
@@ -951,3 +952,600 @@ def test_fingerprint_helper_sanity() -> None:
         file_sha256="0" * 64,
     )
     assert len(fp1) == 64
+
+
+def test_commit_verifier_waits_for_tx3_lock_and_handles_all_outcomes(
+    migrated_upload_db: str, tmp_path: Path
+) -> None:
+    """Round 2 P1: verifier acquires FOR UPDATE first and waits for TX3 resolution."""
+    storage_root = tmp_path / "storage_race"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(storage_root, UPLOAD_VERIFY_LOCK_TIMEOUT_MS=250)
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"race_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                ws_id = ws_ctx.workspace_id
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+                # Use a generous lock timeout for cases A & B so verifier waits cleanly.
+                wait_settings = _settings(storage_root, UPLOAD_VERIFY_LOCK_TIMEOUT_MS=5000)
+                wait_svc = _build_service(
+                    settings=wait_settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+
+                async def _seed_attempt(data: bytes) -> tuple[UUID, UUID, StorageObjectMetadata]:
+                    obj_key = StorageObjectKey.generate()
+                    meta = storage.put_object(iter([data]), key=obj_key, content_type="text/csv")
+                    res_id = uuid4()
+                    tok = uuid4()
+                    now = datetime.now(UTC)
+                    async with session_scope(mgr.session_factory) as s:
+                        s.add(
+                            UploadIdempotencyKey(
+                                id=res_id,
+                                workspace_id=ws_id,
+                                user_id=u_a,
+                                idempotency_key=None,
+                                is_client_idempotent=False,
+                                operation_type="create_dataset",
+                                target_dataset_id=None,
+                                pre_stream_fingerprint="1" * 64,
+                                request_fingerprint="2" * 64,
+                                reservation_token=tok,
+                                pending_object_key=meta.key.value,
+                                expected_sha256=meta.sha256,
+                                expected_size_bytes=meta.size_bytes,
+                                status="in_progress",
+                                created_at=now,
+                                updated_at=now,
+                                expires_at=now + timedelta(minutes=5),
+                            )
+                        )
+                        await s.commit()
+                    return res_id, tok, meta
+
+                # Case A: TX3 holds lock, verifier WAITS, TX3 commits -> object preserved!
+                data_a = b"id,v\n1,tx3commit\n"
+                res_a, tok_a, meta_a = await _seed_attempt(data_a)
+                tx3_locked = asyncio.Event()
+                tx3_release = asyncio.Event()
+
+                async def hold_tx3_commit() -> UUID:
+                    async with mgr.session_factory() as tx3:
+                        await tx3.execute(
+                            select(UploadIdempotencyKey)
+                            .where(UploadIdempotencyKey.id == res_a)
+                            .with_for_update()
+                        )
+                        ds = Dataset(
+                            workspace_id=ws_id,
+                            created_by=u_a,
+                            name="RaceCommit",
+                            tags=[],
+                            status="active",
+                        )
+                        tx3.add(ds)
+                        await tx3.flush()
+                        ver = DatasetVersion(
+                            dataset_id=ds.id,
+                            workspace_id=ws_id,
+                            version_number=1,
+                            original_filename="race.csv",
+                            file_format="csv",
+                            raw_storage_key=meta_a.key.value,
+                            file_size_bytes=meta_a.size_bytes,
+                            sha256=meta_a.sha256,
+                            status="uploaded",
+                        )
+                        tx3.add(ver)
+                        await tx3.flush()
+                        tx3_locked.set()
+                        await tx3_release.wait()
+                        await tx3.commit()
+                        return ver.id
+
+                tx3_task = asyncio.create_task(hold_tx3_commit())
+                await asyncio.wait_for(tx3_locked.wait(), timeout=5.0)
+                verify_task = asyncio.create_task(
+                    wait_svc._verify_commit_outcome_after_exception(
+                        workspace_id=ws_id,
+                        user_id=u_a,
+                        stored_meta=meta_a,
+                        reservation_id=res_a,
+                        reservation_token=tok_a,
+                        final_fingerprint="2" * 64,
+                        original_exc=ConnectionResetError("drop"),
+                    )
+                )
+                await asyncio.sleep(0.2)
+                assert not verify_task.done(), "Verifier MUST wait for TX3 lock!"
+                tx3_release.set()
+                ver_id_a = await tx3_task
+                out_a = await asyncio.wait_for(verify_task, timeout=5.0)
+                assert out_a.response.dataset_version_id == ver_id_a
+                assert storage.exists(meta_a.key)
+
+                # Case B: TX3 holds lock, verifier WAITS, TX3 rolls back -> object deleted!
+                data_b = b"id,v\n1,tx3rollback\n"
+                res_b, tok_b, meta_b = await _seed_attempt(data_b)
+                b_locked = asyncio.Event()
+                b_release = asyncio.Event()
+
+                async def hold_tx3_rollback() -> None:
+                    async with mgr.session_factory() as tx3:
+                        await tx3.execute(
+                            select(UploadIdempotencyKey)
+                            .where(UploadIdempotencyKey.id == res_b)
+                            .with_for_update()
+                        )
+                        b_locked.set()
+                        await b_release.wait()
+                        await tx3.rollback()
+
+                tx3_b = asyncio.create_task(hold_tx3_rollback())
+                await asyncio.wait_for(b_locked.wait(), timeout=5.0)
+                verify_b = asyncio.create_task(
+                    wait_svc._verify_commit_outcome_after_exception(
+                        workspace_id=ws_id,
+                        user_id=u_a,
+                        stored_meta=meta_b,
+                        reservation_id=res_b,
+                        reservation_token=tok_b,
+                        final_fingerprint="2" * 64,
+                        original_exc=ConnectionError("pre-commit drop"),
+                    )
+                )
+                await asyncio.sleep(0.2)
+                assert not verify_b.done(), "Verifier MUST wait for TX3 rollback!"
+                assert storage.exists(meta_b.key)
+                b_release.set()
+                await tx3_b
+                with pytest.raises(ConnectionError):
+                    await asyncio.wait_for(verify_b, timeout=5.0)
+                assert not storage.exists(meta_b.key)
+
+                # Case C: Lock timeout (250ms) -> 503 uncertain & object PRESERVED!
+                data_c = b"id,v\n1,locktimeout\n"
+                res_c, tok_c, meta_c = await _seed_attempt(data_c)
+                c_locked = asyncio.Event()
+                c_release = asyncio.Event()
+
+                async def hold_too_long() -> None:
+                    async with mgr.session_factory() as tx3:
+                        await tx3.execute(
+                            select(UploadIdempotencyKey)
+                            .where(UploadIdempotencyKey.id == res_c)
+                            .with_for_update()
+                        )
+                        c_locked.set()
+                        await c_release.wait()
+                        await tx3.rollback()
+
+                tx3_c = asyncio.create_task(hold_too_long())
+                await asyncio.wait_for(c_locked.wait(), timeout=5.0)
+                with pytest.raises(UploadCommitUncertainError):
+                    await svc._verify_commit_outcome_after_exception(
+                        workspace_id=ws_id,
+                        user_id=u_a,
+                        stored_meta=meta_c,
+                        reservation_id=res_c,
+                        reservation_token=tok_c,
+                        final_fingerprint="2" * 64,
+                        original_exc=ConnectionResetError("drop"),
+                    )
+                assert storage.exists(meta_c.key)
+                c_release.set()
+                await tx3_c
+                # Recovery after lock release cleans up the unreferenced orphan safely.
+                st_c, _ = await wait_svc.reconcile_attempt(workspace_id=ws_id, attempt_id=res_c)
+                assert st_c == "deleted"
+                assert not storage.exists(meta_c.key)
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
+
+    _run(scenario())
+
+
+def test_unkeyed_upload_durable_recovery_lifecycle(migrated_upload_db: str, tmp_path: Path) -> None:
+    """Round 2 P1: uploads WITHOUT Idempotency-Key get durable recovery tracking."""
+    storage_root = tmp_path / "storage_unkeyed"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(storage_root)
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"unk_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                ws_id = ws_ctx.workspace_id
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+
+                # 1. Successful unkeyed upload persists is_client_idempotent=False, key=NULL.
+                out1 = await svc.upload_new_dataset(
+                    workspace_context=ws_ctx,
+                    dataset_input=DatasetCreateInput(name="UnkeyedOK"),
+                    raw_filename="u1.csv",
+                    raw_content_type="text/csv",
+                    raw_idempotency_key=None,
+                    chunks=_bytes_stream(b"id,v\n1,ok\n"),
+                )
+                async with mgr.session_factory() as s:
+                    rows = list(
+                        (
+                            await s.execute(
+                                select(UploadIdempotencyKey).where(
+                                    UploadIdempotencyKey.workspace_id == ws_id,
+                                    UploadIdempotencyKey.is_client_idempotent.is_(False),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert len(rows) == 1
+                    assert rows[0].idempotency_key is None
+                    assert rows[0].status == "completed"
+                    assert rows[0].response_version_id == out1.response.dataset_version_id
+
+                # 2. Unkeyed upload failing before storage publication marks failed & clears key.
+                async def broken() -> AsyncIterator[bytes]:
+                    yield b"id,v\n"
+                    raise RuntimeError("mid-stream abort")
+
+                with pytest.raises(UploadInterruptedError):
+                    await svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="UnkeyedFail"),
+                        raw_filename="uf.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=None,
+                        chunks=broken(),
+                    )
+                async with mgr.session_factory() as s:
+                    failed_rows = list(
+                        (
+                            await s.execute(
+                                select(UploadIdempotencyKey).where(
+                                    UploadIdempotencyKey.workspace_id == ws_id,
+                                    UploadIdempotencyKey.status == "failed",
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert len(failed_rows) == 1
+                    assert failed_rows[0].pending_object_key is None
+
+                # 3. Unkeyed upload with COMMIT success then client exception preserves object.
+                orig_commit = AsyncSession.commit
+                cnt = {"n": 0}
+
+                async def drop_on_4(self_s: AsyncSession) -> None:
+                    cnt["n"] += 1
+                    await orig_commit(self_s)
+                    if cnt["n"] == 4:
+                        raise ConnectionResetError("unkeyed post-commit drop")
+
+                with patch.object(AsyncSession, "commit", drop_on_4):
+                    out_drop = await svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="UnkeyedDrop"),
+                        raw_filename="ud.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=None,
+                        chunks=_bytes_stream(b"id,v\n1,keep\n"),
+                    )
+                assert out_drop.response.version_number == 1
+
+                # 4. Unkeyed upload with unknown COMMIT + unavailable verify DB -> 503,
+                #    blob preserved, brand-new service instance recovers via reconcile_attempt!
+                cnt2 = {"n": 0}
+
+                async def drop_on_4_again(self_s: AsyncSession) -> None:
+                    cnt2["n"] += 1
+                    await orig_commit(self_s)
+                    if cnt2["n"] == 4:
+                        raise ConnectionResetError("drop")
+
+                blobs_before = _count_storage_files(storage_root)[0]
+                with (
+                    patch.object(AsyncSession, "commit", drop_on_4_again),
+                    patch.object(
+                        svc,
+                        "_find_committed_version_by_key",
+                        new=AsyncMock(side_effect=RuntimeError("verify db down")),
+                    ),
+                    pytest.raises(UploadCommitUncertainError),
+                ):
+                    await svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="UnkeyedUncertain"),
+                        raw_filename="uu.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=None,
+                        chunks=_bytes_stream(b"id,v\n1,recover\n"),
+                    )
+                assert _count_storage_files(storage_root)[0] == blobs_before + 1
+                async with mgr.session_factory() as s:
+                    stuck = (
+                        await s.execute(
+                            select(UploadIdempotencyKey)
+                            .where(
+                                UploadIdempotencyKey.workspace_id == ws_id,
+                                UploadIdempotencyKey.is_client_idempotent.is_(False),
+                            )
+                            .order_by(UploadIdempotencyKey.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one()
+                    stuck_id = stuck.id
+                    assert stuck.pending_object_key is not None
+
+                restarted = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+                r_st, r_resp = await restarted.reconcile_attempt(
+                    workspace_id=ws_id, attempt_id=stuck_id
+                )
+                assert r_st == "committed"
+                assert r_resp is not None
+                assert _count_storage_files(storage_root)[0] == blobs_before + 1
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
+
+    _run(scenario())
+
+
+def test_active_upload_lease_renewal_and_fencing(migrated_upload_db: str, tmp_path: Path) -> None:
+    """Round 2 P2: active upload renews its lease; stale fencing token aborts safely."""
+    storage_root = tmp_path / "storage_lease"
+    storage_root.mkdir()
+
+    async def scenario() -> None:
+        await _clear_rate_limits()
+        settings = _settings(
+            storage_root,
+            UPLOAD_IDEMPOTENCY_STALE_SECONDS=30,
+            UPLOAD_LEASE_RENEW_INTERVAL_SECONDS=0.1,
+        )
+        app = create_app(settings)
+        storage = create_storage_backend(settings)
+        created_users: list[UUID] = []
+
+        async with app.router.lifespan_context(app):
+            mgr: DatabaseManager = app.state.db_manager
+            redis_client: Redis = app.state.redis_manager.client
+            try:
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as c:
+                    u_a, _tok = await _register_user(c, f"lease_{uuid4().hex[:8]}@example.com")
+                    created_users.append(u_a)
+
+                ws_ctx = await _load_workspace_context(mgr, u_a)
+                svc = _build_service(
+                    settings=settings, storage=storage, mgr=mgr, redis_client=redis_client
+                )
+
+                # 1. Slow stream triggers heartbeat renewal and blocks duplicate reclaim.
+                key_ok = f"lease-ok-{uuid4().hex[:10]}"
+                first_chunk_sent = asyncio.Event()
+
+                async def slow_stream() -> AsyncIterator[bytes]:
+                    yield b"id,v\n1,a\n"
+                    first_chunk_sent.set()
+                    await asyncio.sleep(0.35)  # spans multiple 0.1s heartbeat renewals
+                    yield b"2,b\n"
+
+                t1 = asyncio.create_task(
+                    svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="LeaseOK"),
+                        raw_filename="lease.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=key_ok,
+                        chunks=slow_stream(),
+                    )
+                )
+                await asyncio.wait_for(first_chunk_sent.wait(), timeout=5.0)
+                # Duplicate while active cannot reclaim!
+                with pytest.raises(UploadInProgressError):
+                    await svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="LeaseOK"),
+                        raw_filename="lease.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=key_ok,
+                        chunks=_bytes_stream(b"id,v\n1,a\n2,b\n"),
+                    )
+                out = await asyncio.wait_for(t1, timeout=10.0)
+                assert out.response.version_number == 1
+
+                # 2. Fencing: if another owner replaces reservation_token mid-stream,
+                #    heartbeat detects loss, aborts upload, and leaves new owner untouched!
+                key_fence = f"lease-fn-{uuid4().hex[:10]}"
+                fence_started = asyncio.Event()
+                new_owner_token = uuid4()
+
+                async def fenced_stream() -> AsyncIterator[bytes]:
+                    yield b"id,v\n1,old\n"
+                    fence_started.set()
+                    await asyncio.sleep(1.5)
+                    yield b"2,should_not_finish\n"
+
+                t_stale = asyncio.create_task(
+                    svc.upload_new_dataset(
+                        workspace_context=ws_ctx,
+                        dataset_input=DatasetCreateInput(name="Fenced"),
+                        raw_filename="f.csv",
+                        raw_content_type="text/csv",
+                        raw_idempotency_key=key_fence,
+                        chunks=fenced_stream(),
+                    )
+                )
+                await asyncio.wait_for(fence_started.wait(), timeout=5.0)
+                async with mgr.engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "UPDATE public.upload_idempotency_keys "
+                            "SET reservation_token = :nt WHERE idempotency_key = :k"
+                        ),
+                        {"nt": new_owner_token, "k": key_fence},
+                    )
+                with pytest.raises(UploadInProgressError):
+                    await asyncio.wait_for(t_stale, timeout=5.0)
+                async with mgr.session_factory() as s:
+                    row = (
+                        await s.execute(
+                            select(UploadIdempotencyKey).where(
+                                UploadIdempotencyKey.idempotency_key == key_fence
+                            )
+                        )
+                    ).scalar_one()
+                    assert row.reservation_token == new_owner_token
+                    assert row.status == "in_progress"
+            finally:
+                await _clear_rate_limits()
+                await _cleanup_users(mgr, created_users)
+
+    _run(scenario())
+
+
+def test_migration_downgrade_refuses_active_and_unresolved_rows(
+    migrated_upload_db: str,
+) -> None:
+    """Round 2 P2: 0010 and 0009 downgrades MUST refuse to silently delete unsafe rows."""
+
+    async def scenario() -> None:
+        cfg = _alembic_cfg(migrated_upload_db)
+        mgr = DatabaseManager.from_settings(
+            Settings(
+                _env_file=None,
+                APP_ENV=AppEnv.TEST,
+                DATABASE_URL=migrated_upload_db,
+            )
+        )
+        uid = uuid4()
+        ws_id = uuid4()
+        try:
+            async with mgr.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.users (id, email_normalized, password_hash, locale) "
+                        "VALUES (:u, :e, 'argon2-placeholder', 'en')"
+                    ),
+                    {"u": uid, "e": f"mig_{uuid4().hex[:8]}@example.com"},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.workspaces "
+                        "(id, owner_user_id, workspace_type, name) "
+                        "VALUES (:w, :u, 'personal', 'MigWS')"
+                    ),
+                    {"w": ws_id, "u": uid},
+                )
+                # Insert unkeyed row -> 0010 downgrade MUST raise!
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.upload_idempotency_keys "
+                        "(id, workspace_id, user_id, idempotency_key, is_client_idempotent, "
+                        " operation_type, pre_stream_fingerprint, request_fingerprint, "
+                        " status, expires_at) "
+                        "VALUES (:id, :w, :u, NULL, false, 'create_dataset', :f, NULL, "
+                        " 'in_progress', now() + interval '5 minutes')"
+                    ),
+                    {"id": uuid4(), "w": ws_id, "u": uid, "f": "a" * 64},
+                )
+
+            with pytest.raises(RuntimeError, match="Refusing to downgrade 0010"):
+                await asyncio.to_thread(command.downgrade, cfg, "0009_harden_upload_idempotency")
+
+            # Remove unkeyed row, insert active keyed row -> 0010 succeeds, 0009 MUST raise!
+            async with mgr.engine.begin() as conn:
+                await conn.execute(
+                    text("DELETE FROM public.upload_idempotency_keys WHERE workspace_id = :w"),
+                    {"w": ws_id},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.upload_idempotency_keys "
+                        "(id, workspace_id, user_id, idempotency_key, is_client_idempotent, "
+                        " operation_type, pre_stream_fingerprint, request_fingerprint, "
+                        " status, expires_at) "
+                        "VALUES (:id, :w, :u, 'active-key-1', true, 'create_dataset', :f, NULL, "
+                        " 'in_progress', now() + interval '5 minutes')"
+                    ),
+                    {"id": uuid4(), "w": ws_id, "u": uid, "f": "b" * 64},
+                )
+
+            await asyncio.to_thread(command.downgrade, cfg, "0009_harden_upload_idempotency")
+            with pytest.raises(RuntimeError, match="Refusing to downgrade 0009"):
+                await asyncio.to_thread(command.downgrade, cfg, "0008_create_upload_idempotency")
+
+            # Switch row to reconciliation_required -> 0009 MUST still raise!
+            async with mgr.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE public.upload_idempotency_keys "
+                        "SET status = 'reconciliation_required', request_fingerprint = :f "
+                        "WHERE workspace_id = :w"
+                    ),
+                    {"w": ws_id, "f": "c" * 64},
+                )
+            with pytest.raises(RuntimeError, match="Refusing to downgrade 0009"):
+                await asyncio.to_thread(command.downgrade, cfg, "0008_create_upload_idempotency")
+
+            # Mark representable completed row -> clean downgrade 0009 -> 0008 -> upgrade head!
+            async with mgr.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE public.upload_idempotency_keys "
+                        "SET status = 'completed', pending_object_key = NULL "
+                        "WHERE workspace_id = :w"
+                    ),
+                    {"w": ws_id},
+                )
+            await asyncio.to_thread(command.downgrade, cfg, "0008_create_upload_idempotency")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+        finally:
+            async with mgr.engine.begin() as conn:
+                await conn.execute(text("DELETE FROM public.users WHERE id = :u"), {"u": uid})
+            await mgr.dispose()
+
+    _run(scenario())

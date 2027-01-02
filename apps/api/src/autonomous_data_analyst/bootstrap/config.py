@@ -343,6 +343,18 @@ class Settings(BaseSettings):
         ge=30,
         le=86_400,
     )
+    upload_lease_renew_interval_seconds: float | None = Field(
+        default=None,  # Defaults to max(0.05, stale_seconds / 3.0)
+        alias="UPLOAD_LEASE_RENEW_INTERVAL_SECONDS",
+        ge=0.05,
+        le=300.0,
+    )
+    upload_verify_lock_timeout_ms: int = Field(
+        default=5000,  # Bounded lock_timeout when verifying ambiguous COMMIT
+        alias="UPLOAD_VERIFY_LOCK_TIMEOUT_MS",
+        ge=100,
+        le=60_000,
+    )
     upload_max_concurrent_per_workspace: int = Field(
         default=4,
         alias="UPLOAD_MAX_CONCURRENT_PER_WORKSPACE",

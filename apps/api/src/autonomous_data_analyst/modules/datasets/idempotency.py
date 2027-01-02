@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     select,
+    update,
 )
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -49,7 +51,14 @@ class UploadIdempotencyKey(Base):
             "idempotency_key",
             name="uq_upload_idempotency_scope_key",
         ),
-        CheckConstraint("length(btrim(idempotency_key)) >= 8", name="key_min_len"),
+        CheckConstraint(
+            "idempotency_key IS NULL OR length(btrim(idempotency_key)) >= 8",
+            name="key_min_len",
+        ),
+        CheckConstraint(
+            "is_client_idempotent = (idempotency_key IS NOT NULL)",
+            name="client_key_consistency",
+        ),
         CheckConstraint(
             "operation_type IN ('create_dataset', 'create_version')",
             name="operation_allowlist",
@@ -100,7 +109,12 @@ class UploadIdempotencyKey(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    is_client_idempotent: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=sa_text("true"),
+    )
     operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
     target_dataset_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     pre_stream_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -151,6 +165,7 @@ class UploadIdempotencyRepository:
                 workspace_id=workspace_id,
                 user_id=user_id,
                 idempotency_key=idempotency_key,
+                is_client_idempotent=True,
                 operation_type=operation_type,
                 target_dataset_id=target_dataset_id,
                 pre_stream_fingerprint=pre_stream_fingerprint,
@@ -173,6 +188,72 @@ class UploadIdempotencyRepository:
         )
         result = await session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def create_unkeyed_attempt(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: UUID,
+        user_id: UUID,
+        operation_type: str,
+        target_dataset_id: UUID | None,
+        pre_stream_fingerprint: str,
+        reservation_token: UUID,
+        now: datetime,
+        expires_at: datetime,
+    ) -> UploadIdempotencyKey:
+        """Create a durable internal recovery record for an upload without Idempotency-Key."""
+        record = UploadIdempotencyKey(
+            id=uuid4(),
+            workspace_id=workspace_id,
+            user_id=user_id,
+            idempotency_key=None,
+            is_client_idempotent=False,
+            operation_type=operation_type,
+            target_dataset_id=target_dataset_id,
+            pre_stream_fingerprint=pre_stream_fingerprint,
+            request_fingerprint=None,
+            reservation_token=reservation_token,
+            pending_object_key=None,
+            expected_sha256=None,
+            expected_size_bytes=None,
+            last_error_code=None,
+            status="in_progress",
+            response_dataset_id=None,
+            response_version_id=None,
+            response_payload=None,
+            created_at=now,
+            updated_at=now,
+            expires_at=expires_at,
+        )
+        session.add(record)
+        await session.flush()
+        return record
+
+    async def renew_lease(
+        self,
+        session: AsyncSession,
+        *,
+        reservation_id: UUID,
+        workspace_id: UUID,
+        reservation_token: UUID,
+        now: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        """Extend lease ONLY if ``reservation_token`` matches and status is ``in_progress``."""
+        stmt = (
+            update(UploadIdempotencyKey)
+            .where(
+                UploadIdempotencyKey.id == reservation_id,
+                UploadIdempotencyKey.workspace_id == workspace_id,
+                UploadIdempotencyKey.reservation_token == reservation_token,
+                UploadIdempotencyKey.status == "in_progress",
+            )
+            .values(expires_at=expires_at, updated_at=now)
+            .returning(UploadIdempotencyKey.id)
+        )
+        result = await session.execute(stmt)
+        return result.scalar_one_or_none() is not None
 
     async def get_for_update(
         self,

@@ -101,7 +101,25 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Revert additive hardening columns back to the 0008 schema."""
+    """Revert additive hardening columns back to 0008 only when no unsafe rows exist."""
+    bind = op.get_bind()
+    unsafe_count = bind.execute(
+        sa.text(
+            "SELECT count(*) FROM public.upload_idempotency_keys "
+            "WHERE status IN ('in_progress', 'reconciliation_required') "
+            "   OR request_fingerprint IS NULL "
+            "   OR pending_object_key IS NOT NULL"
+        )
+    ).scalar_one()
+    if unsafe_count > 0:
+        raise RuntimeError(
+            f"Refusing to downgrade 0009_harden_upload_idempotency: {unsafe_count} active "
+            "or unresolved upload_idempotency_keys row(s) exist (status in "
+            "'in_progress'/'reconciliation_required', NULL request_fingerprint, or "
+            "non-NULL pending_object_key). Reconcile or resolve these records before "
+            "retrying downgrade."
+        )
+
     op.drop_index(
         "ix_upload_idempotency_pending_object_key",
         table_name="upload_idempotency_keys",
@@ -130,14 +148,6 @@ def downgrade() -> None:
         op.f("ck_upload_idempotency_keys_fingerprint_hex64"),
         "upload_idempotency_keys",
         type_="check",
-    )
-
-    # Remove Stage-1 / reconciliation rows that cannot satisfy the stricter 0008 constraints.
-    op.execute(
-        sa.text(
-            "DELETE FROM public.upload_idempotency_keys "
-            "WHERE request_fingerprint IS NULL OR status = 'reconciliation_required'"
-        )
     )
 
     op.alter_column(
