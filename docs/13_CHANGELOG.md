@@ -6,6 +6,16 @@
 
 ---
 
+## `[0.2.0-dev-phase2 — TASK 2.3.2]` — 2027-01-02 (TASK 2.3.2 — Final Config Validation Hardening)
+
+> *Исправлен последний дефект валидации конфигурации в `packages/tabular_processing/src/tabular_processing/models.py`: не-ASCII символы в `quote_char` и `escape_char` теперь отклоняются на этапе создания `CsvProcessingOptions` с `ProcessingConfigInvalidError`.*
+
+### Исправлено (Fixed)
+- **`CsvProcessingOptions` (`models.py`):** `quote_char` и `escape_char` теперь должны быть одиночными печатными ASCII-символами (`isascii()`, `0x20 <= ord < 0x7f`) либо `None`; исключено попадание `UnicodeEncodeError` из `_build_special_chars_re()`.
+- **Тесты (`test_limits.py`):** добавлены параметризованные проверки для `"é"`, `"§"`, `"😀"` (вне BMP), управляющих символов (`\x00`, `\x1f`, `\x7f`), валидных ASCII-символов и `None`.
+
+---
+
 ## `[0.2.0-dev-phase2 — TASK 2.3.1]` — 2027-01-02 (TASK 2.3.1 — Independent Audit Remediation)
 
 > *Устранены 3 замечания независимого аудита TASK 2.3 (`2307a1f`): блокер определения `header_only` при коротких чтениях/границах буфера, строгая типизированная валидация конфигурации и пред-аллокационная потоковая защита размера CSV-полей.*

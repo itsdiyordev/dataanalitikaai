@@ -57,11 +57,22 @@ def test_invalid_limits_rejected(kwargs: dict[str, object]) -> None:
         {"quote_char": '""'},
         {"quote_char": ","},
         {"quote_char": "\n"},
+        {"quote_char": "\x00"},
+        {"quote_char": "\x1f"},
+        {"quote_char": "\x7f"},
+        {"quote_char": "é"},
+        {"quote_char": "§"},
+        {"quote_char": "😀"},
         {"quote_char": 123},
         {"escape_char": "\\\\"},
         {"escape_char": ","},
         {"escape_char": '"'},
         {"escape_char": "\r"},
+        {"escape_char": "\x00"},
+        {"escape_char": "\x7f"},
+        {"escape_char": "é"},
+        {"escape_char": "§"},
+        {"escape_char": "😀"},
         {"escape_char": 123},
         {"double_quote": "yes"},
         {"double_quote": 1},
@@ -110,6 +121,26 @@ def test_invalid_csv_options_rejected(kwargs: dict[str, object]) -> None:
 def test_invalid_limit_types_rejected(kwargs: dict[str, object]) -> None:
     with pytest.raises(ProcessingConfigInvalidError):
         ProcessingLimits(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"quote_char": '"'},
+        {"quote_char": "'"},
+        {"quote_char": None},
+        {"escape_char": "\\"},
+        {"escape_char": None},
+        {"quote_char": None, "escape_char": None},
+        {"quote_char": "'", "escape_char": "\\"},
+    ],
+)
+def test_valid_ascii_and_none_quote_escape_options(kwargs: dict[str, object]) -> None:
+    opts = CsvProcessingOptions(**kwargs)  # type: ignore[arg-type]
+    if "quote_char" in kwargs:
+        assert opts.quote_char == kwargs["quote_char"]
+    if "escape_char" in kwargs:
+        assert opts.escape_char == kwargs["escape_char"]
 
 
 def test_wrong_options_or_limits_objects_rejected() -> None:

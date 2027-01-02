@@ -87,10 +87,12 @@ class CsvProcessingOptions:
             if (
                 not isinstance(self.quote_char, str)
                 or len(self.quote_char) != 1
-                or self.quote_char in ("\n", "\r", "\x00")
+                or not self.quote_char.isascii()
+                or ord(self.quote_char) < 0x20
+                or ord(self.quote_char) == 0x7F
             ):
                 raise ProcessingConfigInvalidError(
-                    "CSV quote_char must be a single valid character or None."
+                    "CSV quote_char must be a single printable ASCII character or None."
                 )
             if self.quote_char == self.delimiter:
                 raise ProcessingConfigInvalidError("CSV quote_char must differ from delimiter.")
@@ -98,10 +100,12 @@ class CsvProcessingOptions:
             if (
                 not isinstance(self.escape_char, str)
                 or len(self.escape_char) != 1
-                or self.escape_char in ("\n", "\r", "\x00")
+                or not self.escape_char.isascii()
+                or ord(self.escape_char) < 0x20
+                or ord(self.escape_char) == 0x7F
             ):
                 raise ProcessingConfigInvalidError(
-                    "CSV escape_char must be a single valid character or None."
+                    "CSV escape_char must be a single printable ASCII character or None."
                 )
             if self.escape_char == self.delimiter or self.escape_char == self.quote_char:
                 raise ProcessingConfigInvalidError(
